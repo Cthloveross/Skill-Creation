@@ -27,6 +27,121 @@ TOOL = {
 }
 
 
+def test_openai_responses_preserves_tools_schema_usage_and_stateless_history():
+    requests = []
+    outputs = [
+        _response(
+            [
+                {
+                    "type": "function_call",
+                    "call_id": "call_local",
+                    "name": "inspect",
+                    "arguments": "{}",
+                }
+            ]
+        ),
+        _response(),
+    ]
+
+    def opener(request, **_kwargs):
+        assert request.full_url == "http://127.0.0.1:18193/v1/responses"
+        assert request.get_header("Authorization") == "Bearer local-placeholder"
+        requests.append(json.loads(request.data))
+        return io.BytesIO(json.dumps(outputs[len(requests) - 1]).encode())
+
+    schema = {
+        "type": "json_schema",
+        "name": "answer",
+        "strict": True,
+        "schema": {"type": "object", "properties": {}},
+    }
+    client = OpenAICompatibleClient(
+        "http://127.0.0.1:18193/v1",
+        config=GenerationConfig(
+            model="Qwen3.8-27B",
+            transport="openai-responses",
+            reasoning_effort="xhigh",
+            max_output_tokens=32768,
+            response_format=schema,
+        ),
+        api_key="local-placeholder",
+        opener=opener,
+    )
+    messages = [{"role": "user", "content": "Inspect the fixture."}]
+    tools = [
+        {
+            "type": "function",
+            "function": {"name": "inspect", "parameters": {"type": "object", "properties": {}}},
+        }
+    ]
+    first = client.complete(messages, tools=tools)
+    second = client.complete(
+        [*messages, first, {"role": "tool", "tool_call_id": "call_local", "content": "done"}],
+        tools=tools,
+    )
+    assert first["tool_calls"][0]["id"] == "call_local"
+    assert second["usage"]["input_tokens"] == 11
+    assert requests[0]["reasoning"] == {"effort": "xhigh"}
+    assert requests[0]["max_output_tokens"] == 32768
+    assert requests[0]["text"]["format"] == schema
+    assert requests[0]["store"] is False and "include" not in requests[0]
+    assert requests[1]["input"][-1] == {
+        "type": "function_call_output",
+        "call_id": "call_local",
+        "output": "done",
+    }
+    assert "local-placeholder" not in repr(client)
+
+
+@pytest.mark.parametrize("model", ["Qwen3.8-27B", "Qwen/Qwen3.8-27B"])
+def test_qwen38_rejects_unsupported_high_before_request(model):
+    with pytest.raises(ValueError, match="Qwen3.8.*high"):
+        GenerationConfig(model=model, transport="openai-responses", reasoning_effort="high")
+
+
+@pytest.mark.parametrize("effort", [None, "none", "low", "medium", "xhigh"])
+def test_qwen38_preserves_supported_reasoning_modes(effort):
+    config = GenerationConfig(
+        model="Qwen/Qwen3.8-27B", transport="openai-responses", reasoning_effort=effort
+    )
+    assert config.reasoning_effort == effort
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://localhost:18193/v1",
+        "http://10.0.0.2:18193/v1/responses",
+        "http://[::1]:18193/v1",
+        "https://models.example.test/v1",
+    ],
+)
+def test_openai_responses_accepts_explicit_secure_or_private_endpoints(endpoint):
+    client = OpenAICompatibleClient(
+        endpoint, config=GenerationConfig(model="local-model", transport="openai-responses")
+    )
+    assert client.endpoint.endswith("/v1/responses")
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://public.example.test/v1",
+        "http://8.8.8.8/v1",
+        "ftp://127.0.0.1/v1",
+        "http://user:secret@127.0.0.1/v1",
+        "http://127.0.0.1/v1?key=secret",
+        "http://127.0.0.1/v1#fragment",
+        "http://127.0.0.1/chat/completions",
+    ],
+)
+def test_openai_responses_rejects_unsafe_or_ambiguous_endpoints(endpoint):
+    with pytest.raises(ValueError):
+        OpenAICompatibleClient(
+            endpoint, config=GenerationConfig(model="local-model", transport="openai-responses")
+        )
+
+
 def test_local_token_counter_preserves_full_input_without_padding_or_special_tokens():
     tokenizers = pytest.importorskip("tokenizers")
     tokenizer = tokenizers.Tokenizer(
@@ -312,6 +427,91 @@ def test_learning_deadline_during_response_is_unknown_and_never_resends(
         with pytest.raises(UnknownOperation):
             client.complete_journaled(journal, "drip", {}, [{"role": "user", "content": "fixture"}])
     assert calls == [1] and journal.status("drip") == "UNKNOWN"
+
+
+@pytest.mark.parametrize("phase", ["opener", "wrapped_opener", "read"])
+def test_socket_timeout_at_learning_deadline_is_unknown_and_never_resends(tmp_path, phase):
+    """A deadline-limited socket wait must not look like provider downtime."""
+    import socket
+    import urllib.error
+    from types import SimpleNamespace
+
+    from tau_skill_evolution.journal import Journal, UnknownOperation
+
+    calls = []
+    reader, peer = socket.socketpair()
+    with reader, peer:
+
+        class Response(io.BytesIO):
+            fp = SimpleNamespace(raw=SimpleNamespace(_sock=reader))
+
+            def read1(self, size):
+                return reader.recv(size)
+
+        def opener(request, *, timeout):
+            calls.append(timeout)
+            if phase == "read":
+                return Response()
+            reader.settimeout(timeout)
+            try:
+                reader.recv(1)
+            except TimeoutError as error:
+                if phase == "wrapped_opener":
+                    raise urllib.error.URLError(error) from error
+                raise
+
+        client = OpenAICompatibleClient(ENDPOINT, opener=opener, timeout_seconds=10)
+        send = client._send
+
+        def send_with_deadline(request):
+            # Start after journal fsyncs so the test measures the socket wait.
+            client.request_deadline = model_module.time.time() + 0.05
+            return send(request)
+
+        client._send = send_with_deadline
+        journal = Journal(tmp_path / "journal")
+        messages = [{"role": "user", "content": "fixture"}]
+        with pytest.raises(UnknownOperation) as error:
+            client.complete_journaled(journal, "deadline", {}, messages)
+        assert error.value.__cause__.code == "learning_timeout"
+        assert str(error.value.__cause__) == "learning wall-clock deadline exhausted"
+        assert isinstance(error.value.__cause__.__cause__, (TimeoutError, urllib.error.URLError))
+        client.request_deadline = None
+        with pytest.raises(UnknownOperation):
+            client.complete_journaled(journal, "deadline", {}, messages)
+    assert len(calls) == 1 and 0 < calls[0] <= 0.05
+    assert journal.status("deadline") == "UNKNOWN"
+
+
+@pytest.mark.parametrize("deadline", [None, 100])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_early_socket_timeout_remains_transport_failure(monkeypatch, deadline, wrapped):
+    import urllib.error
+
+    failure = TimeoutError("fixture timeout")
+    if wrapped:
+        failure = urllib.error.URLError(failure)
+    client, requests = _client(raw=failure)
+    client.request_deadline = deadline
+    monkeypatch.setattr(model_module.time, "time", lambda: 80)
+    with pytest.raises(ModelClientError) as error:
+        client.complete([{"role": "user", "content": "fixture"}])
+    assert error.value.code == "transport_error" and len(requests) == 1
+
+
+@pytest.mark.parametrize("status", [400, 401, 429, 500])
+def test_http_errors_with_learning_deadline_keep_provider_status(monkeypatch, status):
+    import urllib.error
+
+    client, requests = _client(
+        raw=urllib.error.HTTPError(ENDPOINT, status, "fixture", {}, io.BytesIO(b"{}"))
+    )
+    client.request_deadline = 100
+    monkeypatch.setattr(model_module.time, "time", lambda: 80)
+    with pytest.raises(ModelClientError) as error:
+        client.complete([{"role": "user", "content": "fixture"}])
+    assert error.value.code == "http_error" and error.value.status == status
+    assert len(requests) == 1
 
 
 MESSAGES_ENDPOINT = "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1"

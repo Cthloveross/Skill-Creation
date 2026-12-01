@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +44,8 @@ class Runner:
     def __init__(self, root):
         self.task_directory = root / "task"
         (self.task_directory / "environment").mkdir(parents=True)
+        self.task_id = "fixture"
+        self.source = SimpleNamespace(checkout=root, manifest={"files": [], "environments": {}})
         self.learning_workspace, self.public_open, self.container_name = (
             object(),
             True,
@@ -219,6 +222,139 @@ def test_vendored_core_is_hash_verified():
     source = author_source()
     assert source["commit"] == "4380d4bff673dd6e1d58e5babeb2aaa0fe527119"
     assert len(source["files"]) >= 16
+
+
+# Public excerpts from the pinned CoEvoSkills background documents. The unrelated
+# Civ6 excerpt was also present in dialogue-parser's frozen top-five retrieval.
+TASK_BACKGROUNDS = {
+    "dialogue-parser": (
+        "dialogue-graph-basics.md",
+        "# Dialogue Graph Basics\n\nA branching dialogue can be represented as a directed graph: "
+        "declared records\nare nodes, and transitions are directed edges. Cycles and repeated "
+        "references\nto an existing node are normal.\n",
+    ),
+    "civ6-adjacency-optimizer": (
+        "bgp-background.md",
+        "## 5. Hex Grid Coordinate System\n\n"
+        "Civ6 uses **odd-row (odd-r) horizontal offset coordinates**.\n"
+        "Odd-numbered rows are shifted right by half a hex.\n",
+    ),
+}
+
+
+def task_contract_bridge(tmp_path, task_id):
+    instance, runner, *models = bridge(tmp_path)
+    runner.task_id = task_id
+    for source_task, (name, body) in TASK_BACKGROUNDS.items():
+        relative = f"artifacts/background_docs/{source_task}/{name}"
+        path = runner.source.checkout / relative
+        path.parent.mkdir(parents=True)
+        path.write_text(body)
+        runner.source.manifest["files"].append(
+            {
+                "task_id": source_task,
+                "path": relative,
+                "relative_path": "background/" + name,
+                "sha256": hashlib.sha256(body.encode()).hexdigest(),
+            }
+        )
+    # A private file in the checkout must never become a contract source.
+    private = runner.source.checkout / "tasks" / task_id / "tests" / "test_outputs.py"
+    private.parent.mkdir(parents=True)
+    private.write_text("PRIVATE_GRADER_MARKER")
+    frozen = [body for _, body in TASK_BACKGROUNDS.values()]
+    original_exec = runner.author_exec
+
+    def retrieved_exec(command, **kwargs):
+        result = original_exec(command, **kwargs)
+        if "__SKILL_PUBLIC_DOCS_BEGIN__" in command:
+            return ProcessResult(
+                0,
+                (
+                    "__SKILL_PUBLIC_DOCS_BEGIN__\n"
+                    + json.dumps(frozen)
+                    + "\n__SKILL_PUBLIC_DOCS_END__"
+                ).encode(),
+            )
+        elif command == "cat /app/environment/doc/retrieved.md":
+            return ProcessResult(0, "\n".join(frozen).encode())
+        return result
+
+    runner.author_exec = retrieved_exec
+    return instance, runner, models, frozen
+
+
+@pytest.mark.parametrize("task_id", TASK_BACKGROUNDS)
+def test_task_contract_audit_excludes_other_tasks_without_hiding_retrieval(tmp_path, task_id):
+    instance, runner, models, frozen = task_contract_bridge(tmp_path, task_id)
+    native = author_module("agents.terminus_2.harbor_terminus_2_evolution").HarborTerminus2Evolution
+    agent = instance.build_agent(native, logs_dir=tmp_path / "logs")
+    verifier = agent._independent_verifier
+    original_reader = type(verifier)._read_public_doc_sources
+    audit = verifier._audit_structured_coordinate_methodology
+    instruction = (
+        "You will implement a dialogue parser that converts a given text file into a structured "
+        "JSON graph."
+        if task_id == "dialogue-parser"
+        else "Given a map scenario, place city center(s) and districts to maximize total adjacency "
+        "bonuses."
+    )
+    # Reproduce the old adapter failure with an unchanged author audit.
+    old_sources = asyncio.run(original_reader(instance.environment))
+    assert list(old_sources) == frozen
+    assert "generated verifier omitted test_synthetic_coordinate_parity" in audit(
+        tmp_path / "logs", instruction, old_sources
+    )
+    sources = asyncio.run(verifier._read_public_doc_sources(instance.environment))
+    assert sources == (TASK_BACKGROUNDS[task_id][1],)
+    assert bool(audit(tmp_path / "logs", instruction, sources)) == (
+        task_id == "civ6-adjacency-optimizer"
+    )
+    assert audit(tmp_path / "logs", "An odd-row hex grid task", sources)
+    visible = asyncio.run(instance.environment.exec("cat /app/environment/doc/retrieved.md"))
+    assert visible.stdout.encode() == "\n".join(frozen).encode()
+    assert models[0].calls == models[1].calls == []
+    assert type(verifier)._read_public_doc_sources is original_reader
+    assert "PRIVATE_GRADER_MARKER" not in str(sources)
+    assert runner.calls[-1][0] == "cat /app/environment/doc/retrieved.md"
+
+
+@pytest.mark.parametrize("failure", ["hash", "symlink", "private_path"])
+def test_task_contract_source_failure_stops_before_any_model_call(tmp_path, failure):
+    instance, runner, models, _ = task_contract_bridge(tmp_path, "dialogue-parser")
+    entry = runner.source.manifest["files"][0]
+    path = runner.source.checkout / entry["path"]
+    if failure == "hash":
+        path.write_text("changed public original")
+    elif failure == "symlink":
+        body = path.read_bytes()
+        path.unlink()
+        target = tmp_path / "outside.md"
+        target.write_bytes(body)
+        path.symlink_to(target)
+    else:
+        entry["path"] = "tasks/dialogue-parser/tests/test_outputs.py"
+    native = author_module("agents.terminus_2.harbor_terminus_2_evolution").HarborTerminus2Evolution
+    with pytest.raises(ValueError, match="author_task_contract_source"):
+        instance.build_agent(native, logs_dir=tmp_path / "logs")
+    assert models[0].calls == models[1].calls == runner.calls == []
+
+
+def test_task_contract_sources_are_isolated_between_concurrent_controllers(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    native = author_module("agents.terminus_2.harbor_terminus_2_evolution").HarborTerminus2Evolution
+
+    def read(task_id):
+        instance, *_ = task_contract_bridge(tmp_path / task_id, task_id)
+        agent = instance.build_agent(native, logs_dir=tmp_path / task_id / "logs")
+        return asyncio.run(
+            agent._independent_verifier._read_public_doc_sources(instance.environment)
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sources = list(pool.map(read, TASK_BACKGROUNDS))
+    assert sources == [(body,) for _, body in TASK_BACKGROUNDS.values()]
 
 
 def test_author_controller_discovers_original_skill_creator_resources():

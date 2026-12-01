@@ -1,0 +1,10 @@
+{
+  "dataset": "SkillGenBench",
+  "repository": "https://huggingface.co/datasets/anonymous-skillgenbench/SkillGenBench",
+  "revision": "4e23915c65f0f1e7c8bacea00feb33974d936ef9",
+  "manifest": "data/task_manifest.csv",
+  "manifest_sha256": "f3f0c35df037c1c3030294b429596f3044dc5c902ef5fdc14f8478409f3d5ef2",
+  "split": "test",
+  "source": "Code Doc",
+  "expected_task_count": 28
+}

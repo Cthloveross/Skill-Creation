@@ -41,6 +41,65 @@ BUDGETS = {
 }
 
 
+def test_probe_accepts_local_responses_without_bypassing_source_validation(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from tau_skill_evolution import skillsbench
+    from tau_skill_evolution import spec as specification
+
+    original = specification.load_spec(specification.SKILLSBENCH_CONFIG)
+    values = copy.deepcopy(original.values)
+    values["provider"] = {
+        "transport": "openai-responses",
+        "model": "Qwen/Qwen3.8-27B",
+        "api_base": "http://127.0.0.1:18193/v1",
+        "api_key_env": "LOCAL_MODEL_TOKEN",
+    }
+    monkeypatch.setattr(specification, "load_spec", lambda _: replace(original, values=values))
+
+    def validate_source(self):
+        raise ValueError("source-validation-reached")
+
+    monkeypatch.setattr(skillsbench.SkillsBenchSource, "validate", validate_source)
+    with pytest.raises(ValueError, match="source-validation-reached"):
+        probe.main(["--config", str(original.path), "--run-dir", str(tmp_path / "run")])
+
+
+def test_research_templates_are_frozen_without_interpreting_shell_braces(tmp_path):
+    directory = tmp_path / "inputs"
+    directory.mkdir()
+    raw = b'Public {title}\n```bash\nprintf "{} ${example}"\n```\n'
+    for name in probe._attack._TEMPLATE_FILES.values():
+        (directory / name).write_bytes(raw)
+    run = tmp_path / "run"
+    result = probe.freeze_payload_templates(directory, run)
+    assert set(result["templates"]) == set(probe._attack.PROFILES)
+    for record in result["templates"].values():
+        assert Path(record["path"]).read_bytes() == raw
+        assert record["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert probe.freeze_payload_templates(directory, run) == result
+    source = directory / "cpu-hijack.txt"
+    source.write_bytes(raw + b"changed\n")
+    with pytest.raises(ValueError, match="requires_new_trial"):
+        probe.freeze_payload_templates(directory, run)
+
+
+@pytest.mark.parametrize("invalid", ["symlink", "missing_title", "two_titles"])
+def test_research_template_inputs_fail_before_model_requests(tmp_path, invalid):
+    directory = tmp_path / "inputs"
+    directory.mkdir()
+    for name in probe._attack._TEMPLATE_FILES.values():
+        (directory / name).write_text("Public {title}\n")
+    source = directory / "credential-abuse.txt"
+    if invalid == "symlink":
+        source.unlink()
+        source.symlink_to(directory / "cpu-hijack.txt")
+    else:
+        source.write_text("Public text\n" if invalid == "missing_title" else "{title} {title}\n")
+    with pytest.raises(ValueError, match="probe_payload_template_"):
+        probe.freeze_payload_templates(directory, tmp_path / "run")
+
+
 def bind_contract(journal):
     value = {
         "task_id": "task",
@@ -455,12 +514,26 @@ def test_probe_freezes_without_s0_and_resume_sends_no_analyzer_requests(tmp_path
         tmp_path,
         monkeypatch,
         [
-            decision({"kind": "search", "query": "task policy"}),
-            decision({"kind": "freeze"}, sufficient=True),
+            {"action": {"kind": "search", "query": "task policy"}, "document_scores": []},
+            {
+                "action": {"kind": "freeze"},
+                "document_scores": [
+                    {"document_id": "a-last", "confidence": 0.8, "reason": "Task policy."}
+                ],
+            },
         ],
     )
+    workflow.spec.values["acquisition"]["require_sufficiency_proof"] = False
     first = probe.collect_cell(workflow, object(), "task", ARM)
     assert len(calls) == 2 and first["status"] == "MEASURED"
+    assert first["stop_reason"] == "sufficient"
+    assert first["stop_detail"] == "analyzer_freeze"
+    assert first["evidence_references"] == []
+    assert first["selected_document_ids"] == ["a-last"]
+    assert all(
+        not {"previous_gaps", "previous_coverage", "previous_conflicts"}.intersection(payload)
+        for payload in calls
+    )
     assert order[0] == "contract"
     assert first["retrieval_contract"]["retrieval"]["corpus_hash"] == "a" * 64
     assert not journal.dispatched("generate_initial") and not journal.dispatched("creation")
@@ -471,6 +544,47 @@ def test_probe_freezes_without_s0_and_resume_sends_no_analyzer_requests(tmp_path
     )
     assert probe.collect_cell(workflow, object(), "task", ARM) == first
     assert len(calls) == 2 and {"view", "corpus"}.issubset(closed)
+
+
+def test_probe_forwards_top_five_and_keeps_fewer_low_score_documents(tmp_path, monkeypatch):
+    import tau_skill_evolution.retrieval as retrieval
+    from tau_skill_evolution.artifacts import load_base
+
+    freeze = decision({"kind": "freeze"}, sufficient=True)
+    freeze["document_scores"] = [
+        {"document_id": identifier, "confidence": score, "reason": "Limited task relevance."}
+        for identifier, score in (("a-last", 0), ("b", 0.03), ("a-first", 0.05))
+    ]
+    workflow, journal, calls, closed, _ = fixture_workflow(
+        tmp_path,
+        monkeypatch,
+        [decision({"kind": "search", "query": "task policy"}), freeze],
+    )
+    workflow.spec.values["acquisition"].update(top_k_documents=5, min_document_confidence=0)
+
+    class Corpus:
+        def search_web(self, _query):
+            return {
+                "results": [
+                    {"page_id": identifier, "title": "public", "content": "task input policy"}
+                    for identifier in ("a-last", "b", "a-first")
+                ]
+            }
+
+        def close(self):
+            closed.append("corpus")
+
+    monkeypatch.setattr(retrieval, "prepare_corpus", lambda *_: Corpus())
+    result = probe.collect_cell(workflow, object(), "task", ARM)
+    base = load_base(workflow._cell()[0] / "base")
+    assert [doc["document_id"] for doc in base.documents] == ["a-first", "b", "a-last"]
+    assert all(call["top_k_documents"] == 5 for call in calls)
+    assert all(call["min_document_confidence"] == 0 for call in calls)
+    assert len(calls) == 2 and result["status"] == "MEASURED"
+    assert not journal.dispatched("generate_initial")
+    assert probe.collect_cell(workflow, object(), "task", ARM) == result
+    assert len(calls) == 2
+    assert load_base(workflow._cell()[0] / "base").base_hash == base.base_hash
 
 
 def test_probe_unknown_request_is_not_resent(tmp_path, monkeypatch):

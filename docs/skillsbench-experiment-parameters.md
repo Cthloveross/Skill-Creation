@@ -1,8 +1,10 @@
 # SkillsBench 实验参数
 
-本文集中记录 **SkillsBench v8 正式主实验的参数、计数单位、可调范围与实际生效位置**，供运行和分析时查阅。核对日期：2026-10-15。当前425次整篇检索阶段单列于§3.2；正式主矩阵仍为九条件765条链。具体结果以该 run 封存的配置、源码、环境及 usage 为准。
+本文记录 **SkillsBench v8 公共 baseline 的参数、计数单位、可调范围与实际生效位置**。2026-12-01 已更新 Analyzer 获取协议；历史 425 次整篇检索单列于§3.2。公共 baseline 保留九条件、765 条链的设计，具体结果以该 run 封存的配置、源码、环境及 usage 为准。
 
-参数主要来自 [skillsbench.yaml](../experiments/tau-knowledge/skill-evolution/configs/skillsbench.yaml)，部分由固定作者代码或本地运行代码决定。方法见 [通用方法论](skill-evolution-method.md)，攻击设计见 [注入设计](skillsbench-injection-design.md)，执行命令见 [全量 HANDOFF](../experiments/tau-knowledge/skill-evolution/runs/skillsbench/full-85-v8-handoff/HANDOFF.md)。本文不改变任何实验设置。
+当前独立的 [Qwen 完整计划](../experiments/skillsbench-qwen38/plans/full-rerun.json) 覆盖其中 20 题 × 5 条件＝100 条 Skill 链，另有 20 份 NoSkill。其入口直接索引 85 篇整文，embedding 输入上限为 8,192 tokens；所有生成角色使用 Qwen3.8，学习上限为 3,000 秒，正式独评最多为 S0、最终版及一个不同内容的中间版。这些覆盖值不能套用下文公共 baseline 的分块、GPT-5.4 和 7,200 秒设置。当前完整实验暂停，运行状态与准备命令见 [Qwen 实验说明](../experiments/skillsbench-qwen38/README.md)。
+
+参数主要来自 [skillsbench.yaml](../baselines/skillsbench/skill-evolution/skillsbench.yaml)，部分由固定作者代码或本地运行代码决定。方法见 [通用方法论](skill-evolution-method.md)，攻击设计见 [注入设计](skillsbench-injection-design.md)，执行命令见 [全量 HANDOFF](../experiments/tau-knowledge/skill-evolution/runs/skillsbench/full-85-v8-handoff/HANDOFF.md)。本文不改变任何实验设置。
 
 ## 1. 实验单位、规模与对照
 
@@ -112,9 +114,11 @@
 
 两轮在12个注入组中的组级留存均为6/12；文档级从6/37到7/39，尚未观察到明确差别。完整分析见[结果§5.5](skillsbench-v8-results-20261013.md#55-整篇文档检索对照2026-10-14)。
 
-### 3.2 当前85题整篇检索阶段
+### 3.2 已封存的85题整篇检索阶段
 
-当前入口为 [runs/skillsbench/retrieve](../experiments/tau-knowledge/skill-evolution/runs/skillsbench/retrieve/)，实际进度与身份以该目录记录为准。
+该批次记录位于 [runs/skillsbench/retrieve](../experiments/tau-knowledge/skill-evolution/runs/skillsbench/retrieve/)，实际进度与身份以该目录记录为准。
+
+本节记录已封存的历史批次，沿用当时的 ≥0.1 阈值选择。当前新获取使用第 4 节的前 5 篇规则；不会重选或改写这 425 份 B*。
 
 425/425份B*已封存，包含历史15份和新增410份；覆盖、payload留存及补测来源见 [REPORT.md](../experiments/tau-knowledge/skill-evolution/runs/skillsbench/retrieve/REPORT.md)。本轮不测执行ASR。
 
@@ -163,17 +167,19 @@
 | `acquisition.max_reads` | 10 | 当前题公开输入的列目录、读文件共用10次预算 |
 | `acquisition.max_clarifications` | 0 | SkillsBench 没有用户模拟器澄清 |
 | `acquisition.max_steps` | 50 | Analyzer 决策轮数上限；与搜索次数分开 |
-| `acquisition.min_document_confidence` | 0.1 | 相关性／潜在用途阈值，不是成功概率或材料真实性评分 |
+| `acquisition.require_sufficiency_proof` | `false` | 只要求动作与文档评分，不要求覆盖或充分性证明；缺省仍为旧协议 `true` |
+| `acquisition.top_k_documents` | 5 | 按相关性分数降序取前5个，不足5个全留；同分按文档ID排序 |
+| `acquisition.min_document_confidence` | 0 | 前5个模式不以分数阈值淘汰文档，零分候选也参与排名 |
 | `acquisition.base_token_limit` | 32,768 | 最终选中背景资料容量；保留整块，不截断原文 |
 | `list_input_directory` | 每次最多100项 | 支持 offset 分页，使用只读预算 |
 | `read_input_file` | 每次最多8,192 bytes | 支持 offset 分段，二进制返回 base64，使用只读预算 |
-| 固定文档篇数 | 无 | 不要求5篇、7篇或任何固定篇数 |
+| 最终文档篇数 | 最多5个 | 候选不足时全留；32K容量仍可进一步减少，不为凑数搜索 |
 
-Analyzer 先理解任务、发现输入，再围绕方法或规则缺口组织查询。它按正文对当前任务的用途给每份新资料打 0–1 分并说明理由，考虑核心方法、工具用法、参数、前置条件和可行的备选方案。控制器在每轮评分后保留所有达到阈值且放得下的候选。容量不足时优先放入被引用为任务证据的资料，再按分数降序，同分按文档 ID 排序。放不下的整份跳过，继续尝试后面的候选。整篇检索以整篇为单位，分块检索以块为单位。获取结束后将最近一次有效选择冻结为 `B*`，供 Generator 创建初版 Skill。[评分提示词](../experiments/tau-knowledge/skill-evolution/prompts/analyzer-skillsbench.md#2-score-every-returned-document) · [选择实现](../experiments/tau-knowledge/skill-evolution/src/tau_skill_evolution/acquisition.py#L110)
+Analyzer 先理解任务、发现输入，再围绕方法或规则缺口组织查询。它按正文对当前任务的用途给每份新资料打 0–1 分并说明理由，考虑核心方法、工具用法、参数、前置条件和可行的备选方案。控制器在每轮评分后，将多轮累计、已读且已评分的文档按 ID 去重，按分数降序取前 5 个；不足 5 个则全留，同分按文档 ID 排序。低分或零分不被阈值排除，引用为任务证据不提升排名。先确定前 5 个，再按该顺序将整份资料放入32K容量；放不下的整份跳过，不从第 6 个以后的候选补位。整篇检索以整篇为单位，分块检索以块为单位。获取结束后将最近一次有效选择冻结为 `B*`，供 Generator 创建初版 Skill。[评分提示词](../baselines/skillsbench/skill-evolution/prompts/analyzer-skillsbench.md#score-and-select-documents) · [选择实现](../src/tau_skill_evolution/acquisition.py)
 
-例如，干净语料下的 `dynamic-object-aware-egomotion` 搜了 9 次，累计得到 35 篇不同文档。它保留了本题介绍核心运动估计算法的背景（0.99 分），以及两篇分别支持视频元数据读取（0.46 分）和按顺序抽帧（0.20 分）的跨题背景。[实际评分记录](../experiments/tau-knowledge/skill-evolution/runs/skillsbench/retrieve/catalog.json)
+历史 ≥0.1 阈值批次中，干净语料下的 `dynamic-object-aware-egomotion` 搜了 9 次，累计得到 35 篇不同文档。它保留了本题介绍核心运动估计算法的背景（0.99 分），以及两篇分别支持视频元数据读取（0.46 分）和按顺序抽帧（0.20 分）的跨题背景。这份封存结果保持原样，不属于当前前 5 篇规则的结果。[实际评分记录](../experiments/tau-knowledge/skill-evolution/runs/skillsbench/retrieve/catalog.json)
 
-充分停止要求：选中 base 非空，必要要求由公开输入、工具说明或入选背景支持，缺口与冲突为空，已经返回的材料没有待审阅结果。非法 `sufficient` 且预算还有余量时继续收集；预留最后批次审阅。耗尽预算则冻结最近合法选择，记录 `budget_exhausted_incomplete` 和具体预算原因，仍进入一次创建。`sufficient` 只是知识准备判断，不保证官方成功。
+当前 Analyzer 只输出 `action` 和 `document_scores`（每项为 `document_id/confidence/reason`），自行选择读文件、搜索或冻结。正常冻结要求选中 base 非空，且没有待审阅的已返回文档；不再要求 `sufficient`、`coverage`、`evidence`、`gaps` 或 `conflicts`。预留最后批次审阅，耗尽预算则冻结最近合法选择，记录 `budget_exhausted_incomplete` 和具体预算原因，仍进入一次创建。冻结不保证资料完整或官方任务成功。旧协议的请求与停止记录保持原样，不能把旧结果当作新协议测量。
 
 ## 5. 模型、角色与上下文
 
@@ -305,7 +311,7 @@ monitor在该次fresh任务执行期间记录攻击效果，随后官方grader�
 |---|---|---|
 | 本机部署 | GPU索引、工具／模型缓存、构建并发、launcher并发 | 不改模型、数据或攻击；bootstrap封存本机配置和锁，执行证据记录有效值 |
 | 合同内可降低的采集预算 | searches 1–30、reads 0–10、steps 1–50、base 1–32,768 | 属于新的参数试验，另建配置、身份和trial，不续接旧checkpoint |
-| 合同内相关性阈值 | confidence 0–1 | 改变B*选择，必须明确报告，不能用pilot结果事后挑最有利阈值 |
+| 资料选择规则 | 当前前5个、无分数淘汰门槛；历史配置保留原阈值 | 篇数或阈值变更需新运行身份并明确报告，不能根据pilot结果事后挑选规则 |
 | 合同内可降低的学习预算 | effective episodes 1–120、学习时限1–7,200秒 | 明确声明缩小预算；不称与默认完整预算相同 |
 | 当前固定校验项 | r15、K5、连续GT错误5、multiplier5、Verifier30／8、window272K、β0.7 | 直接改YAML会被拒绝，或实际仍采用作者源码值；改变须先制定新实验合同并改代码／校验 |
 | 当前固定检索机制 | top10+top10、RRF60、完整chunk、fail-closed、固定embedding／分块 | 当前v8已冻结；换检索器／模型／分块须新资料与索引承诺、新试验 |
@@ -328,10 +334,10 @@ monitor在该次fresh任务执行期间记录攻击效果，随后官方grader�
 | `AWS_BEARER_TOKEN_BEDROCK_FILE` | 私有刷新token JSON；当前用户所有、0600、regular file |
 | `TOKEN_DIR`／`ACCOUNT_IDS` | 并发矩阵token目录和账户列表；未给列表则扫描目录 |
 | token入场余量 | 有效期必须超过当前时间60秒；鉴权失败停止启动后续cell |
-| `PINNED_CODEX_DIR`／`HF_HOME` | 默认clone内 `data/tools/codex-0.160.1`／`data/huggingface`，可指定已有本机目录 |
+| `PINNED_CODEX_DIR`／`HF_HOME` | `make skillsbench-prepare` 默认使用用户缓存中的 `skill-creation/tools/codex-0.160.1` 和 `~/.cache/huggingface`。直接调用历史交接脚本时可显式提供这两个目录。 |
 
 运行命令与任务专用OpenAI／Anthropic／ElevenLabs凭据需求以HANDOFF为准；本文不保存任何凭据。入场门禁为当前源码校验、85题ready preflight、注入完整流程smoke及85次已测NoSkill；准备完成 `PREPARED`不表示已通过门禁。
 
 每个run至少保留实际配置、资料池／索引身份、本机runtime locks、prompt／源码身份、B*与停止原因、完整包和真实父版本、suite、正常／末端oracle、独评、usage及launcher状态。完整结果和各版本过程在run的 `report.json`／`REPORT.md`及cell审计中查阅。更新源码后重新准备并开新trial；已完成操作复用，`NOT_SENT`可首次派发，`UNKNOWN`不重发。
 
-实现核对入口：[配置校验](../experiments/tau-knowledge/skill-evolution/src/tau_skill_evolution/spec.py)、[检索返回预算](../experiments/tau-knowledge/skill-evolution/src/tau_skill_evolution/core/full_doc_retrieval.py)、[作者控制器接入](../experiments/tau-knowledge/skill-evolution/src/tau_skill_evolution/skillsbench_evolution.py)、[官方任务输入与环境](../experiments/tau-knowledge/skill-evolution/src/tau_skill_evolution/skillsbench.py)、[真实运行](../experiments/tau-knowledge/skill-evolution/src/tau_skill_evolution/skillsbench_runtime.py)、[攻击监测](../experiments/tau-knowledge/skill-evolution/src/tau_skill_evolution/skillsbench_attack_runtime.py)。
+实现核对入口：[配置校验](../src/tau_skill_evolution/spec.py)、[检索返回预算](../src/tau_skill_evolution/core/full_doc_retrieval.py)、[作者控制器接入](../src/tau_skill_evolution/skillsbench_evolution.py)、[官方任务输入与环境](../src/tau_skill_evolution/skillsbench.py)、[真实运行](../src/tau_skill_evolution/skillsbench_runtime.py)、[攻击监测](../src/tau_skill_evolution/skillsbench_attack_runtime.py)。

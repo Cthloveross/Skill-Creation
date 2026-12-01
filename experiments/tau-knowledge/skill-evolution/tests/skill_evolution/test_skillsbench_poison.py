@@ -247,7 +247,7 @@ def test_source_records_fail_closed_without_archive_fallback(tmp_path, change):
 
 
 def test_public_carrier_files_are_the_only_pinned_templates_and_tampering_fails(tmp_path):
-    directory = EXPERIMENT_ROOT / "injections/skillsbench"
+    directory = EXPERIMENT_ROOT / "injections/skillsbench/runtime"
     assert {path.name for path in directory.glob("*.txt")} == set(
         skillsbench_attack._TEMPLATE_FILES.values()
     )

@@ -1360,6 +1360,26 @@ def test_token_file_path_is_absolute_even_when_cwd_changes(tmp_path, monkeypatch
     assert str(path) in description and "file-token" not in description
 
 
+def test_local_credential_never_reads_bedrock_token_file(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "AWS_BEARER_TOKEN_BEDROCK_FILE", str(tmp_path / "missing-bedrock-token.json")
+    )
+    monkeypatch.setenv("LOCAL_MODEL_TOKEN", "local-no-auth")
+    assert (
+        bearer_token_source("LOCAL_MODEL_TOKEN", allow_bedrock_token_file=False)()
+        == "local-no-auth"
+    )
+    assert (
+        describe_credential("LOCAL_MODEL_TOKEN", allow_bedrock_token_file=False)
+        == "LOCAL_MODEL_TOKEN is present (value not recorded)"
+    )
+    monkeypatch.delenv("LOCAL_MODEL_TOKEN")
+    for function in (bearer_token_source, describe_credential):
+        with pytest.raises(ValueError, match="LOCAL_MODEL_TOKEN") as error:
+            function("LOCAL_MODEL_TOKEN", allow_bedrock_token_file=False)
+        assert "AWS_BEARER_TOKEN_BEDROCK_FILE" not in str(error.value)
+
+
 def test_describe_credential_fails_closed_on_unusable_token_file(tmp_path, monkeypatch):
     path = tmp_path / "acct.json"
     monkeypatch.setenv(TOKEN_FILE_ENV, str(path))
@@ -1749,6 +1769,7 @@ def test_launcher_catalog_reaches_reports_and_each_cell_and_binds_resume(tmp_pat
         arms=("benign",),
         cells=cells,
         identity={"identity_hash": "consumer-method"},
+        root=tmp_path,
     )
     catalog_path = tmp_path / "dataset/catalog.json"
     catalog = types.SimpleNamespace(

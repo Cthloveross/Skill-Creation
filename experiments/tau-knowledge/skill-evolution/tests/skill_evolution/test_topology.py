@@ -2,14 +2,23 @@ from pathlib import Path
 
 import pytest
 from tau_skill_evolution import cli, model, workflow
+from tau_skill_evolution.constants import (
+    BASELINES_ROOT,
+    DATASETS_ROOT,
+    PACKAGE_ROOT,
+    REPOSITORY_ROOT,
+)
 from tau_skill_evolution.runtime_controls import RuntimeControls, RuntimeGenerationSettings
-from tau_skill_evolution.spec import load_spec
+from tau_skill_evolution.spec import DEFAULT_CONFIG, SKILLSBENCH_CONFIG, load_spec
 
 
-def test_current_experiment_owns_all_runtime_source_and_dependencies():
+def test_runtime_resolves_shared_package_and_legacy_dependencies():
     spec = load_spec()
-    source = spec.root / "src" / "tau_skill_evolution"
-    assert all(Path(module.__file__).is_relative_to(source) for module in (cli, model, workflow))
+    assert PACKAGE_ROOT == REPOSITORY_ROOT / "src" / "tau_skill_evolution"
+    assert all(
+        Path(module.__file__).resolve().is_relative_to(PACKAGE_ROOT)
+        for module in (cli, model, workflow)
+    )
     assert spec.upstream.is_relative_to(spec.root / "data")
     embedding = (spec.root / spec.values["embedding"]["vllm"]).resolve()
     assert embedding.is_relative_to(spec.root / "data" / "embedding")
@@ -17,17 +26,22 @@ def test_current_experiment_owns_all_runtime_source_and_dependencies():
     assert (spec.root / "configs" / "upstream-checkout-manifest.json").is_file()
 
 
-def test_repository_has_no_other_experiment_or_duplicate_source_tree():
+def test_repository_has_canonical_resources_and_nonduplicating_legacy_paths():
     root = load_spec().root
-    repository = root.parents[2]
-    assert tuple(path.name for path in root.parent.iterdir() if path.is_dir()) == (
-        "skill-evolution",
+    package_alias = root / "src/tau_skill_evolution"
+    assert package_alias.is_symlink() and package_alias.resolve() == PACKAGE_ROOT
+    for config in (DEFAULT_CONFIG, SKILLSBENCH_CONFIG):
+        assert config.is_relative_to(BASELINES_ROOT)
+        assert (root / "configs" / config.name).resolve() == config
+    assert (root / "configs/upstream-manifest.json").resolve() == (
+        DATASETS_ROOT / "tau-knowledge/upstream-manifest.json"
     )
-    assert tuple(path.name for path in (repository / "experiments").iterdir() if path.is_dir()) == (
-        "tau-knowledge",
+    assert (root / "data/skillsbench/public-manifest.json").resolve() == (
+        DATASETS_ROOT / "skillsbench/public-manifest.json"
     )
-    assert not (repository / "src").exists()
-    assert not (repository / "tests").exists()
+    assert (root / "data/skillsbench/corpus/manifest.json").resolve() == (
+        DATASETS_ROOT / "skillsbench/corpus/manifest.json"
+    )
 
 
 def test_runtime_controls_reject_unsupported_gpt_reasoning_effort():

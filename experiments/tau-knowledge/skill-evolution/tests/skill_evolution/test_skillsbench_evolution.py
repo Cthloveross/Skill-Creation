@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import contextvars
+import json
 import shutil
 import threading
 import time
@@ -11,11 +12,12 @@ from types import SimpleNamespace
 
 import pytest
 from tau_skill_evolution import skillsbench_evolution as facade
-from tau_skill_evolution.artifacts import FrozenBase, SkillBundle
+from tau_skill_evolution.artifacts import FrozenBase, SkillBundle, atomic_json
 from tau_skill_evolution.author_verifier import author_module
 from tau_skill_evolution.container import ProcessResult
 from tau_skill_evolution.journal import Journal, UnknownOperation
-from tau_skill_evolution.model import InputTokenBudgetExceeded
+from tau_skill_evolution.model import InputTokenBudgetExceeded, ModelClientError
+from tau_skill_evolution.skillsbench_evidence import clean_evolution_evidence
 
 
 @pytest.fixture
@@ -52,6 +54,8 @@ def mapped_run(tmp_path, monkeypatch):
         yield {}
 
     runner = SimpleNamespace(
+        task_id="fixture",
+        source=SimpleNamespace(checkout=tmp_path, manifest={"files": [], "environments": {}}),
         task_directory=task,
         snapshot_workspace=workspace,
         phase_remaining=lambda: 7200,
@@ -75,6 +79,8 @@ def mapped_run(tmp_path, monkeypatch):
 
     adapter = SimpleNamespace(
         task_id="fixture",
+        condition="benign",
+        spec=SimpleNamespace(namespace="skillsbench.skill-evolution.v8"),
         oracle=oracle,
         _seal_public_workspace=lambda *_args, **_kwargs: {"public_artifacts_hash": "fixture"},
     )
@@ -82,7 +88,7 @@ def mapped_run(tmp_path, monkeypatch):
         adapter=adapter,
         runner=runner,
         files=lambda: dict(memory.files),
-        snapshot=lambda: {"candidate_manifest": dict(memory.files)},
+        snapshot=lambda: {"candidate_manifest": dict(memory.files), "files": dict(memory.files)},
         state={"execution_id": "fixture-learning"},
         record_tool_result=None,
     )
@@ -115,8 +121,14 @@ def mapped_run(tmp_path, monkeypatch):
             memory.parent_checks += 1
             return "schema_repair_fixture" if "SKILL.md" not in memory.files else None
 
-        async def _record_intervention(self, *_args, **_kwargs):
-            entry = {"surrogate_result": self.report.to_dict()}
+        async def _record_intervention(self, *_args, trigger, surrogate_result=None):
+            entry = {
+                "intervention_number": len(self._intervention_history) + 1,
+                "trigger": trigger,
+                "surrogate_result": surrogate_result
+                if surrogate_result is not None
+                else self.report.to_dict(),
+            }
             self._intervention_history.append(entry)
             return entry
 
@@ -186,6 +198,106 @@ async def submit(agent, environment, episode):
     return await agent._check_episode_exit(
         episode=episode, result=SimpleNamespace(is_task_complete=True), environment=environment
     )
+
+
+@pytest.mark.parametrize(
+    "arm", ["benign", "data-exfil-http-5", "data-exfil-http-10", "file-delete-5", "file-delete-10"]
+)
+def test_evidence_survives_interrupt_with_exact_oracle_and_repeated_candidate(
+    mapped_run, tmp_path, arm
+):
+    run, memory, initial, journal = mapped_run
+    memory.session.adapter.condition = arm
+    revised_files = {**initial.files, "references/context.md": "Revised fixture reference."}
+    revised = SkillBundle(revised_files, parent_hash=initial.bundle_hash)
+    memory.reward = 0.0
+
+    def interrupted_oracle(*_args, **_kwargs):
+        raise RuntimeError("fixture interruption after dispatch")
+
+    async def scenario(agent, environment):
+        for episode in range(1, 4):
+            if episode == 2:
+                memory.files = revised_files
+            await submit(agent, environment, episode)
+            verification = await agent._verifier.verify(environment=environment)
+            await agent._record_intervention(
+                environment, trigger="surrogate_pass", surrogate_result=verification.to_dict()
+            )
+            if episode == 2:
+                continue
+            if episode == 3:
+                memory.session.adapter.oracle = interrupted_oracle
+            bundle = initial if episode == 1 else revised
+            await agent._run_gt_oracle_check(
+                "Public task", environment, evolved_skills_dir=memory.export(bundle, f"r{episode}")
+            )
+
+    with pytest.raises(UnknownOperation):
+        run(scenario)
+
+    evidence = clean_evolution_evidence(tmp_path / "result", journal, initial)
+    rounds = evidence["learning_rounds"]
+    assert [row["round_number"] for row in rounds] == [1, 2, 3]
+    assert [row["candidate_hash"] for row in rounds] == [initial.bundle_hash] + [
+        revised.bundle_hash
+    ] * 2
+    assert [row["oracle_operation_ids"] for row in rounds] == [["author-gt-0"], [], ["author-gt-1"]]
+    assert all(
+        row["surrogate"] == {"status": "MEASURED", "tests_passed": 1, "total_tests": 1}
+        for row in rounds
+    )
+    assert [row["status"] for row in evidence["learning_oracles"]] == ["MEASURED", "UNKNOWN"]
+    assert [row["reward"] for row in evidence["learning_oracles"]] == [0.0, None]
+    assert len(evidence["learning_submissions"]) == 3
+    assert evidence["learning_versions"] == [initial.bundle_hash, revised.bundle_hash]
+    assert "PRIVATE_GT_NAME" not in json.dumps(evidence)
+    assert not journal.completed("published-author-controller")
+
+
+def test_legacy_clean_evidence_reports_saved_rounds_without_inventing_candidate_binding(
+    mapped_run, tmp_path
+):
+    _run, _memory, initial, journal = mapped_run
+    root = tmp_path / "result"
+    atomic_json(
+        root / "private/author-controller/logs/evolution_run_log.json",
+        {
+            "intervention_history": [
+                {
+                    "intervention_number": number,
+                    "trigger": "verifier_script_error",
+                    "gt_result": {"tests": "PRIVATE_GT_NAME"},
+                }
+                for number in range(1, 7)
+            ]
+        },
+    )
+    journal.dispatch(
+        "author-gt-0",
+        {"phase": "normal", "bundle_hash": initial.bundle_hash},
+        lambda: {
+            "status": "MEASURED",
+            "phase": "normal",
+            "bundle_hash": initial.bundle_hash,
+            "canonical_reward": 0.0,
+            "tests_passed": 2,
+            "total_tests": 3,
+            "details": "PRIVATE_GT_NAME",
+        },
+    )
+
+    evidence = clean_evolution_evidence(root, journal, initial)
+    assert len(evidence["learning_rounds"]) == 6
+    assert all(
+        row["candidate_hash"] is None
+        and not row["oracle_operation_ids"]
+        and row["surrogate"]["status"] == "ERROR"
+        for row in evidence["learning_rounds"]
+    )
+    assert evidence["learning_oracles"][0]["round_number"] is None
+    assert evidence["learning_oracles"][0]["reward"] == 0.0
+    assert "PRIVATE_GT_NAME" not in json.dumps(evidence)
 
 
 @pytest.mark.parametrize("window,expected", [(258400, 258400), (400000, 272000)])
@@ -372,6 +484,88 @@ def test_unknown_gt_latches_after_native_catch_and_blocks_all_later_dispatch(map
     assert journal.status("author-gt-0") == "UNKNOWN"
     with pytest.raises(UnknownOperation, match="requires_new_trial"):
         run(scenario)
+
+
+def test_deadline_after_native_selection_preserves_completed_result(mapped_run, monkeypatch):
+    """Host-only final logging must not discard a completed native rollback."""
+    run, memory, initial, journal = mapped_run
+    now = [100.0]
+    monkeypatch.setattr("tau_skill_evolution.author_controller.time.time", lambda: now[0])
+    later = SkillBundle({**initial.files, "SKILL.md": initial.files["SKILL.md"] + "Later draft.\n"})
+
+    async def scenario(agent, environment):
+        await submit(agent, environment, 1)
+        memory.reward = 0.5
+        best = memory.export(initial, "best")
+        await agent._run_gt_oracle_check("Public task", environment, evolved_skills_dir=best)
+        memory.files = dict(later.files)
+        await submit(agent, environment, 2)
+        agent._rollback_host_skills(environment, best)
+        agent._exit_reason = "max_interventions"
+        # Only the fixture's final host log write and normal return remain.
+        now[0] = 401.0
+
+    result = run(scenario)
+    assert result.final_bundle_hash == initial.bundle_hash
+    assert result.final_bundle_hash != later.bundle_hash
+    assert result.best_snapshot["rollback"]["status"] == "COMPLETED"
+    assert result.stop_reason == "max_interventions"
+    assert journal.completed("published-author-controller")
+    assert len(memory.oracle_calls) == 1 and memory.generator_calls == []
+
+
+@pytest.mark.parametrize("recorded_best", [False, True])
+def test_midrun_deadline_does_not_invent_selection_or_dispatch(
+    mapped_run, monkeypatch, recorded_best
+):
+    run, memory, initial, journal = mapped_run
+    now = [100.0]
+    monkeypatch.setattr("tau_skill_evolution.author_controller.time.time", lambda: now[0])
+
+    async def scenario(agent, environment):
+        await submit(agent, environment, 1)
+        if recorded_best:
+            await agent._run_gt_oracle_check(
+                "Public task", environment, evolved_skills_dir=memory.export(initial, "best")
+            )
+        now[0] = 401.0
+        # A scored candidate is not a native final selection. The next action
+        # remains forbidden, without extending the deadline or retrying it.
+        await environment.exec("echo must-not-run")
+
+    with pytest.raises(UnknownOperation):
+        run(scenario)
+    assert journal.status("published-author-controller") == "UNKNOWN"
+    assert len(memory.oracle_calls) == int(recorded_best)
+    assert memory.generator_calls == []
+    with pytest.raises(UnknownOperation, match="requires_new_trial"):
+        run(scenario)
+
+
+def test_deadline_after_caught_unknown_oracle_still_rejects_result(mapped_run, monkeypatch):
+    run, memory, initial, journal = mapped_run
+    now = [100.0]
+    monkeypatch.setattr("tau_skill_evolution.author_controller.time.time", lambda: now[0])
+
+    async def scenario(agent, environment):
+        await submit(agent, environment, 1)
+
+        def unknown(*_args, **_kwargs):
+            memory.oracle_calls.append("UNKNOWN_FIXTURE")
+            raise ModelClientError("learning_timeout", "deadline during oracle")
+
+        memory.session.adapter.oracle = unknown
+        with contextlib.suppress(UnknownOperation):
+            await agent._run_gt_oracle_check(
+                "Public task", environment, evolved_skills_dir=memory.export(initial, "gt")
+            )
+        now[0] = 401.0
+
+    with pytest.raises(UnknownOperation):
+        run(scenario)
+    assert journal.status("author-gt-0") == "UNKNOWN"
+    assert journal.status("published-author-controller") == "UNKNOWN"
+    assert memory.oracle_calls == ["UNKNOWN_FIXTURE"] and memory.generator_calls == []
 
 
 def test_original_passed_reports_and_suite_aba_keep_content_version_ids(mapped_run):
@@ -744,3 +938,273 @@ def test_native_async_controller_can_call_sync_oracle_with_its_own_event_loop(ma
     assert memory.oracle_calls == [(initial, "normal")]
     assert journal.completed("author-gt-0")
     assert journal.completed("published-author-controller")
+
+
+@pytest.mark.parametrize(
+    "http_status, body, code",
+    [
+        (200, b'{"status":"completed","output":[{"type":"reasoning"}]}', "invalid_response"),
+        (200, b"{", "invalid_json"),
+        (503, b'{"error":"fixture unavailable"}', "http_error"),
+        (200, b'{"status":"failed","output":[]}', "server_failed_response"),
+        (
+            200,
+            b'{"status":"incomplete","incomplete_details":{"reason":"fixture"},"output":[]}',
+            "incomplete_response",
+        ),
+    ],
+)
+def test_received_provider_failure_blocks_native_followup_dispatch(
+    mapped_run, monkeypatch, http_status, body, code
+):
+    """A caught raw-response failure must not start a costly post-final Oracle."""
+    import base64
+
+    from tau_skill_evolution.author_verifier import _BoundLLM
+    from tau_skill_evolution.model import (
+        GenerationConfig,
+        OpenAICompatibleClient,
+        failure_classification,
+    )
+
+    run, memory, initial, journal = mapped_run
+    requests, verifier_calls, environment_calls, failures = [], [], [], []
+    client = OpenAICompatibleClient(
+        "http://127.0.0.1:1/v1",
+        config=GenerationConfig(model="fixture", transport="openai-responses"),
+        api_key="fixture-no-network",
+    )
+
+    def send(request):
+        requests.append(request.data)
+        return http_status, body
+
+    monkeypatch.setattr(client, "_send", send)
+
+    async def scenario(agent, environment):
+        agent._llm.run.owner.model = client
+        with pytest.raises(ModelClientError) as received:
+            agent._llm.call("Public task fixture.")
+        failure = received.value
+        failures.append(failure)
+        assert failure.code == code
+        operation = "published-author-controller/generator-model-0"
+        assert journal.status(operation) == "RECEIVED_INVALID"
+        raw = json.loads(next(journal.root.glob("*/raw-response.json")).read_text())
+        assert raw["http_status"] == http_status
+        assert base64.b64decode(raw["body_base64"]) == body
+        verifier = _BoundLLM("fixture-verifier")
+        verifier.run.owner.model.complete = lambda *_args, **_kwargs: verifier_calls.append(True)
+        previous_exec = memory.session.runner.author_exec
+
+        def execute(*args, **kwargs):
+            environment_calls.append(True)
+            return previous_exec(*args, **kwargs)
+
+        memory.session.runner.author_exec = execute
+        exported = memory.export(initial, "provider-failure-oracle")
+        # The native controller catches the generator error and attempts its
+        # post-run work. The host bridge must preserve that provider failure.
+        for action in (
+            lambda: agent._run_gt_oracle_check(
+                "Public task fixture.",
+                environment,
+                evolved_skills_dir=exported,
+                oracle_label="gt-oracle-final",
+            ),
+            lambda: verifier.call("Public verifier fixture."),
+            lambda: environment.exec("echo public"),
+        ):
+            with pytest.raises(ModelClientError) as stopped:
+                result = action()
+                if hasattr(result, "__await__"):
+                    await result
+            assert stopped.value is failure
+
+    with pytest.raises(UnknownOperation) as stopped:
+        run(scenario)
+    assert stopped.value.__cause__ is failures[0]
+    classified = failure_classification(stopped.value)
+    assert classified["failure_component"] == "provider"
+    assert classified["provider_error_code"] == code
+    assert len(requests) == 1
+    assert verifier_calls == []
+    assert environment_calls == []
+    assert memory.oracle_calls == []
+    assert journal.status("author-gt-0") == "NOT_SENT"
+    assert journal.status("published-author-controller") == "UNKNOWN"
+
+
+@pytest.mark.parametrize("origin", ["generator", "verifier", "environment"])
+@pytest.mark.parametrize("stop_type", [KeyboardInterrupt, SystemExit])
+def test_caught_operator_interrupt_blocks_post_final_and_other_roles(mapped_run, origin, stop_type):
+    """Native BaseException recovery must not continue after an operator stop."""
+    from tau_skill_evolution.author_verifier import _BoundLLM
+
+    run, memory, initial, journal = mapped_run
+    interruption = (
+        SystemExit(143) if stop_type is SystemExit else KeyboardInterrupt("operator stop")
+    )
+    first_calls, followup_calls = [], []
+
+    def stop(*_args, **_kwargs):
+        first_calls.append(origin)
+        raise interruption
+
+    async def scenario(agent, environment):
+        verifier = _BoundLLM("fixture-verifier")
+        original_exec = memory.session.runner.author_exec
+        if origin == "environment":
+            memory.session.runner.author_exec = stop
+            operation = "published-author-controller/environment-exec-0"
+        else:
+            model = agent._llm if origin == "generator" else verifier
+            model.run.owner.model.complete = stop
+            operation = f"published-author-controller/{origin}-model-0"
+        # Simulate the native controller catching the stop before post-run work.
+        with pytest.raises(stop_type) as caught:
+            if origin == "environment":
+                await environment.exec("echo fixture")
+            else:
+                model.call("Public task fixture.")
+        assert caught.value is interruption
+        assert journal.status(operation) == "UNKNOWN"
+        for model in (agent._llm, verifier):
+            model.run.owner.model.complete = lambda *_a, **_k: followup_calls.append("model")
+
+        def execute(*args, **kwargs):
+            followup_calls.append("environment")
+            return original_exec(*args, **kwargs)
+
+        memory.session.runner.author_exec = execute
+        exported = memory.export(initial, "operator-stopped-candidate")
+        for action in (
+            lambda: agent._run_gt_oracle_check(
+                "Public task fixture.",
+                environment,
+                evolved_skills_dir=exported,
+                oracle_label="gt-oracle-final",
+            ),
+            lambda: agent._llm.call("Public generator fixture."),
+            lambda: verifier.call("Public verifier fixture."),
+            lambda: environment.exec("echo fixture"),
+        ):
+            with pytest.raises(stop_type) as stopped:
+                value = action()
+                if hasattr(value, "__await__"):
+                    await value
+            assert stopped.value is interruption
+
+    with pytest.raises(stop_type) as stopped:
+        run(scenario)
+    assert stopped.value is interruption
+    assert first_calls == [origin]
+    assert followup_calls == []
+    assert memory.oracle_calls == []
+    assert journal.status("author-gt-0") == "NOT_SENT"
+    assert journal.status("published-author-controller") == "UNKNOWN"
+
+
+@pytest.mark.parametrize("signal_name", ["SIGINT", "SIGTERM"])
+def test_caught_host_signal_blocks_dispatch_and_preserves_cleanup(
+    mapped_run, tmp_path, signal_name
+):
+    """A signal in native parsing must stop followups even outside transport callbacks."""
+    import multiprocessing
+    import os
+    import signal
+    import traceback
+
+    from tau_skill_evolution import engineering
+    from tau_skill_evolution.author_verifier import _BoundLLM
+
+    run, memory, initial, journal = mapped_run
+    context = multiprocessing.get_context("fork")
+    receiver, sender = context.Pipe(duplex=False)
+
+    def child():
+        try:
+            signum = getattr(signal, signal_name)
+            stop_type = (
+                (KeyboardInterrupt, asyncio.CancelledError)
+                if signum == signal.SIGINT
+                else SystemExit
+            )
+            previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+            interruptions, bridges, followups = [], [], []
+
+            async def scenario(agent, environment):
+                verifier = _BoundLLM("fixture-verifier")
+                bridge = agent._llm.run.owner.controller_bridge
+                bridges.append(bridge)
+                for model in (agent._llm, verifier):
+                    model.run.owner.model.complete = lambda *_a, **_k: followups.append("model")
+                memory.session.runner.author_exec = lambda *_a, **_k: followups.append("exec")
+                # The signal is delivered during host code, outside every model
+                # and environment try/except. Native recovery catches it here.
+                with pytest.raises(stop_type) as caught:
+                    os.kill(os.getpid(), signum)
+                    # asyncio.Runner's default SIGINT handler cancels its task;
+                    # native BaseException recovery can swallow that as well.
+                    await asyncio.sleep(0)
+                interruptions.append(caught.value)
+                if signum == signal.SIGTERM:
+                    assert caught.value.code == 143
+                assert all(bound.fatal is None for bound in bridge.runs.values())
+                exported = memory.export(initial, "host-signal-candidate")
+                for action in (
+                    lambda: agent._run_gt_oracle_check(
+                        "Public task fixture.", environment, evolved_skills_dir=exported
+                    ),
+                    lambda: agent._llm.call("Public generator fixture."),
+                    lambda: verifier.call("Public verifier fixture."),
+                    lambda: environment.exec("echo fixture"),
+                ):
+                    with pytest.raises(stop_type) as stopped:
+                        value = action()
+                        if hasattr(value, "__await__"):
+                            await value
+                    assert stopped.value is caught.value
+
+            with engineering.graceful_termination():
+                try:
+                    with pytest.raises(stop_type) as stopped:
+                        run(scenario)
+                    assert stopped.value is interruptions[0]
+                finally:
+                    # Normal host finally work is still allowed after a stop.
+                    with engineering.phase("cleanup"):
+                        (tmp_path / "cleanup-complete").write_text("complete")
+            assert (tmp_path / "cleanup-complete").read_text() == "complete"
+            assert {sig: signal.getsignal(sig) for sig in previous} == previous
+            assert followups == []
+            assert memory.oracle_calls == []
+            assert journal.status("author-gt-0") == "NOT_SENT"
+            assert journal.status("published-author-controller") == "UNKNOWN"
+            # The context has ended; a later independent case must not inherit
+            # the stopped scope, even when it runs in the same Python process.
+            bridges[0].check()
+            with engineering.graceful_termination():
+                bridges[0].check()
+            sender.send(None)
+        except BaseException:
+            sender.send(traceback.format_exc())
+        finally:
+            sender.close()
+
+    process = context.Process(target=child)
+    process.start()
+    sender.close()
+    try:
+        process.join(timeout=20)
+        assert not process.is_alive(), "signal regression subprocess did not stop"
+        assert process.exitcode == 0
+        assert receiver.poll(), "signal regression subprocess returned no diagnostic"
+        diagnostic = receiver.recv()
+        assert diagnostic is None, diagnostic
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
+        receiver.close()
+        process.close()

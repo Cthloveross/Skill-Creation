@@ -1491,8 +1491,9 @@ def docker_runner(public_source, tmp_path, monkeypatch):
                         else:
                             child.unlink()
                     return ProcessResult(0)
-                if len(command) > 3 and command[-3] == "snapshot":
-                    source, archive = command[-2:]
+                if "snapshot" in command:
+                    index = command.index("snapshot")
+                    source, archive = command[index + 1 : index + 3]
                     if source not in self.filesystem:
                         return ProcessResult(44)
                     saved = tmp_path / Path(archive).name
@@ -2055,6 +2056,7 @@ def test_official_grader_failure_keeps_raw_private_evidence(
 ):
     runner, docker, _lock = docker_runner
     docker.reward, docker.report, docker.grader_failure = reward, report, failure
+    docker.grader_exit = -9 if failure == "timeout" else 0
     docker.diagnostics = b"captured diagnostics"
     evidence = tmp_path / "private/official-grader"
     with runner.episode(SkillBundle({"SKILL.md": "public skill"})) as episode:
@@ -2063,6 +2065,7 @@ def test_official_grader_failure_keeps_raw_private_evidence(
         result = runner.grade(episode)
     assert result["status"] == "NOT_MEASURED" and result["failure"] == expected
     record = json.loads((evidence / "evidence.json").read_text())
+    assert result["grader_exit_code"] == record["grader_exit_code"] == docker.grader_exit
     assert record["verdict"] == result and record["official_items"] == []
     assert record["process_failure"] == failure
     assert record["output_capture"]["limit_exceeded"] is (failure == "output_limit")
@@ -2878,7 +2881,11 @@ def test_snapshot_preserves_missing_output_roots_but_rejects_copy_errors(docker_
     original = docker.run
 
     def missing(command, **kwargs):
-        if command[:2] == ["docker", "exec"] and command[-3:-1] == ["snapshot", "/outputs"]:
+        if (
+            command[:2] == ["docker", "exec"]
+            and "snapshot" in command
+            and command[command.index("snapshot") + 1] == "/outputs"
+        ):
             return ProcessResult(44)
         return original(command, **kwargs)
 
@@ -2956,8 +2963,8 @@ def test_snapshot_rejects_unsafe_or_invalid_archives_and_cleans_up(docker_runner
 
     def corrupt(command, **kwargs):
         result = original(command, **kwargs)
-        if command[:2] == ["docker", "exec"] and command[-3] == "snapshot":
-            archive = docker.archives[command[-1]]
+        if command[:2] == ["docker", "exec"] and "snapshot" in command:
+            archive = docker.archives[command[command.index("snapshot") + 2]]
             if unsafe == "truncated":
                 archive.write_bytes(b"invalid tar")
             else:
@@ -3419,6 +3426,7 @@ def test_docker_preparation_restores_task_user_and_never_embeds_official_tests(
     )
 
     def run(command, **_kwargs):
+        assert _kwargs["timeout"] == (600 if "build" in command else 10)
         if "build" in command:
             assert _kwargs["stdout"] is runtime.sys.stderr
             recipe = (
@@ -3436,6 +3444,9 @@ def test_docker_preparation_restores_task_user_and_never_embeds_official_tests(
         return SimpleNamespace(returncode=0)
 
     def output(command, **_kwargs):
+        assert _kwargs["timeout"] == (30 if command[1:2] == ["run"] else 10)
+        if command[1:2] == ["info"]:
+            return "fixture-engine"
         if "inspect" in command:
             return json.dumps(
                 [
@@ -3509,7 +3520,7 @@ def test_docker_preparation_restores_task_user_and_never_embeds_official_tests(
         runtime.BoundedProcessTransport,
         "run",
         lambda _self, command, **_kwargs: ProcessResult(
-            0, stdout=json.dumps([{"Id": command[-1]}]).encode()
+            0, stdout=json.dumps([{"Id": digest} for digest in command[3:]]).encode()
         ),
     )
     reused = runtime.prepare_docker(
@@ -3539,6 +3550,8 @@ def test_docker_preparation_rejects_base_tag_drift_without_sealing_lock(
         return SimpleNamespace(returncode=0)
 
     def output(command, **_kwargs):
+        if command[1:2] == ["info"]:
+            return "fixture-engine"
         assert command[1:3] == ["image", "inspect"]
         inspections.append(list(command))
         drifting = len(inspections) >= (2 if drift_stage == "before" else 3)
@@ -3636,6 +3649,8 @@ def test_public_main_derivative_rejects_drift_without_sealing_lock(
 
     def output(command, **_kwargs):
         nonlocal runtime_inspections
+        if command[1:2] == ["info"]:
+            return "fixture-engine"
         if "inspect" not in command:
             return (
                 b"[2,7,18]"
@@ -3718,7 +3733,7 @@ def test_old_baseline_grader_lock_cannot_admit_new_episode_runtime(
     path = runner.runtime_lock_path
     runner.transport = SimpleNamespace(
         run=lambda command, **_kwargs: ProcessResult(
-            0, stdout=json.dumps([{"Id": command[-1]}]).encode()
+            0, stdout=json.dumps([{"Id": digest} for digest in command[3:]]).encode()
         )
     )
     path.write_text(json.dumps(value))
@@ -3763,6 +3778,9 @@ def test_existing_invalid_runtime_lock_is_preserved_without_automatic_rebuild(
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(runtime.subprocess, "run", command)
+    monkeypatch.setattr(
+        runtime.subprocess, "check_output", lambda *_args, **_kwargs: "fixture-engine"
+    )
 
     def unavailable(_self):
         raise ContainerUnavailable(reason)

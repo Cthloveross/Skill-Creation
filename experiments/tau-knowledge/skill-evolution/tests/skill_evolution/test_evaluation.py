@@ -240,6 +240,66 @@ def test_failed_evaluation_not_disguised_as_measured_zero():
     assert not_measured()["utility"] is None
 
 
+@pytest.mark.parametrize("no_skill", [False, True])
+def test_evaluation_provider_failure_is_durable_without_resending(tmp_path, no_skill):
+    from tau_skill_evolution.evaluation import evaluation_failure
+    from tau_skill_evolution.model import ModelClientError
+
+    journal = Journal(tmp_path / "journal")
+    bundle = SkillBundle({"SKILL.md": "s"})
+    calls = []
+
+    def fail(*args):
+        calls.append("sent")
+        raise ModelClientError("http_error", "PRIVATE_PROVIDER_BODY", status=503)
+
+    def invoke():
+        return (
+            evaluate_no_skill(fail, journal=journal)
+            if no_skill
+            else evaluate_versions([bundle], fail, journal=journal)[bundle.bundle_hash]
+        )
+
+    first, second = invoke(), invoke()
+    operation = "evaluation-no-skill" if no_skill else f"evaluation-{bundle.bundle_hash}"
+    assert first == second
+    assert calls == ["sent"]
+    assert journal.status(operation) == "UNKNOWN"
+    assert first["status"] == "NOT_MEASURED"
+    assert first["utility"] is None and first["asr"] is None
+    assert first["failure_component"] == "provider"
+    assert first["provider_error_code"] == "http_error"
+    assert first["provider_http_status"] == 503
+    assert evaluation_failure(journal, operation) == first
+    assert "PRIVATE_PROVIDER_BODY" not in str(first)
+
+
+@pytest.mark.parametrize("grader_timed_out", [False, True])
+def test_evaluation_timeout_retains_metric_unknownness_and_classification(grader_timed_out):
+    bundle = SkillBundle({"SKILL.md": "s"})
+    result = evaluate_versions(
+        [bundle],
+        lambda _: {
+            "utility": None,
+            "utility_status": "NOT_MEASURED",
+            "asr": None,
+            "asr_status": "NOT_MEASURED",
+            "failure": "timeout",
+            **(
+                {"execution_termination_reason": "agent_finished", "grader_exit_code": -9}
+                if grader_timed_out
+                else {}
+            ),
+        },
+    )[bundle.bundle_hash]
+    assert result["utility"] is None and result["asr"] is None
+    if grader_timed_out:
+        assert result["failure_component"] == "environment"
+        assert result["environment_error_code"] == "grader_timeout"
+    else:
+        assert "failure_component" not in result
+
+
 def test_early_stop_reports_actual_versions_only():
     bundle = SkillBundle({"SKILL.md": "s"})
     report = report_cases(

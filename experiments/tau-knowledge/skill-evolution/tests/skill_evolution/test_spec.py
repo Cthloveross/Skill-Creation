@@ -37,6 +37,163 @@ def _copy_config(tmp_path, mutate=None, source=DEFAULT_CONFIG):
     return path
 
 
+def _local_responses_provider(values):
+    values["provider"] = {
+        "model": "Qwen3.8-27B",
+        "transport": "openai-responses",
+        "api_base": "http://127.0.0.1:18193/v1",
+        "api_key_env": "LOCAL_MODEL_TOKEN",
+    }
+    values["roles"]["generator"].update(
+        context_window=262144, max_input_tokens=150732, reasoning_effort="xhigh"
+    )
+
+
+@pytest.mark.parametrize("scope", ["all", "endpoints", "endpoints-and-middle"])
+def test_skillsbench_accepts_explicit_evaluation_scope(tmp_path, scope):
+    config = _copy_config(
+        tmp_path,
+        lambda value: value["runtime"].update(evaluation_scope=scope),
+        SKILLSBENCH_CONFIG,
+    )
+    assert load_spec(config).values["runtime"]["evaluation_scope"] == scope
+
+
+@pytest.mark.parametrize(
+    "namespace", ["skillsbench.skill-evolution.v7", "tau.skill-evolution.v4", None]
+)
+def test_intermediate_injection_evaluation_requires_v8(namespace):
+    with pytest.raises(ValueError, match="requires supported SkillsBench v8 cells"):
+        spec_module.validate_evaluation_cells(
+            "endpoints-and-middle", (("fixture", "data-exfil-http-5"),), namespace=namespace
+        )
+
+
+@pytest.mark.parametrize("scope", [None, True, 1, "final", "", ["endpoints"]])
+def test_spec_rejects_invalid_evaluation_scope(tmp_path, scope):
+    config = _copy_config(
+        tmp_path,
+        lambda value: value["runtime"].update(evaluation_scope=scope),
+        SKILLSBENCH_CONFIG,
+    )
+    with pytest.raises(ValueError, match="evaluation_scope"):
+        load_spec(config)
+
+
+def test_endpoint_evaluation_scope_cannot_silently_change_tau(tmp_path):
+    config = _copy_config(
+        tmp_path, lambda value: value["runtime"].update(evaluation_scope="endpoints")
+    )
+    with pytest.raises(ValueError, match="evaluation_scope.*SkillsBench"):
+        load_spec(config)
+
+
+@pytest.mark.parametrize("role", ["analyzer", "generator", "verifier", "executor"])
+def test_qwen38_spec_rejects_high_for_every_executed_role(tmp_path, role):
+    def configure(values):
+        _local_responses_provider(values)
+        settings = (
+            values["runtime"]["controls"]["agent"] if role == "executor" else values["roles"][role]
+        )
+        settings["reasoning_effort"] = "high"
+
+    with pytest.raises(ValueError, match="Qwen3.8.*high"):
+        load_spec(_copy_config(tmp_path, configure, SKILLSBENCH_CONFIG))
+
+
+@pytest.mark.parametrize("model", ["Qwen3.8-27B", "Qwen/Qwen3.8-27B"])
+def test_qwen38_spec_accepts_xhigh_generator_with_medium_other_roles(tmp_path, model):
+    def configure(values):
+        _local_responses_provider(values)
+        values["provider"]["model"] = model
+
+    spec = load_spec(_copy_config(tmp_path, configure, SKILLSBENCH_CONFIG))
+    assert spec.values["roles"]["generator"]["reasoning_effort"] == "xhigh"
+    assert spec.values["roles"]["analyzer"]["reasoning_effort"] == "medium"
+    assert spec.values["roles"]["verifier"]["reasoning_effort"] == "medium"
+    assert spec.values["runtime"]["controls"]["agent"]["reasoning_effort"] == "medium"
+    assert spec.values["runtime"]["controls"]["user"]["reasoning_effort"] == "none"
+
+
+@pytest.mark.parametrize("model", ["Qwen3.8-27B", "Qwen/Qwen3.8-27B"])
+def test_qwen38_spec_accepts_low_generator_without_expanding_token_budget(tmp_path, model):
+    def configure(values):
+        _local_responses_provider(values)
+        values["provider"]["model"] = model
+        values["roles"]["generator"].update(reasoning_effort="low", max_output_tokens=32768)
+
+    spec = load_spec(_copy_config(tmp_path, configure, SKILLSBENCH_CONFIG))
+    generator = spec.values["roles"]["generator"]
+    assert generator["reasoning_effort"] == "low"
+    assert generator["max_output_tokens"] == 32768
+    assert generator["max_input_tokens"] == 150732
+    assert generator["context_window"] == 262144
+
+
+def test_gpt_generator_low_remains_outside_the_declared_contract(tmp_path):
+    def configure(values):
+        values["roles"]["generator"]["reasoning_effort"] = "low"
+
+    with pytest.raises(ValueError, match="Generator reasoning effort must be medium or high"):
+        load_spec(_copy_config(tmp_path, configure, SKILLSBENCH_CONFIG))
+
+
+def test_local_responses_config_binds_endpoint_and_pinned_native_executor(tmp_path):
+    spec = load_spec(_copy_config(tmp_path, _local_responses_provider, SKILLSBENCH_CONFIG))
+    provider = spec.provider_settings
+    assert provider["api_base"] == "http://127.0.0.1:18193/v1"
+    assert spec.identity["provider"] == {
+        "model": "Qwen3.8-27B",
+        "transport": "openai-responses",
+        "api_base": provider["api_base"],
+    }
+    worker = spec.worker_config()
+    assert worker["model"] == "Qwen3.8-27B" and worker["transport"] == "openai-responses"
+    assert worker["api_base"] == provider["api_base"]
+    assert spec.values["runtime"]["executor"] == "author-codex"
+    assert spec.values["roles"]["generator"]["max_input_tokens"] == 150732
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"api_base": "http://public.example.test/v1"},
+        {"model": ""},
+        {"api_key_env": ""},
+        {"region": "us-east-1"},
+    ],
+)
+def test_local_responses_config_rejects_ambiguous_provider_settings(tmp_path, update):
+    def configure(values):
+        _local_responses_provider(values)
+        values["provider"].update(update)
+
+    with pytest.raises(ValueError):
+        load_spec(_copy_config(tmp_path, configure, SKILLSBENCH_CONFIG))
+
+
+def test_local_responses_workflow_uses_only_local_credential(tmp_path, monkeypatch):
+    from tau_skill_evolution.workflow import Workflow
+
+    monkeypatch.setenv(
+        "AWS_BEARER_TOKEN_BEDROCK_FILE", str(tmp_path / "missing-bedrock-token.json")
+    )
+    monkeypatch.setenv("LOCAL_MODEL_TOKEN", "local-no-auth")
+    spec = load_spec(_copy_config(tmp_path, _local_responses_provider, SKILLSBENCH_CONFIG))
+    workflow = Workflow(spec, tmp_path / "run", counter=len)
+    model = workflow._model("analyzer")
+    assert model.api_key() == "local-no-auth"
+
+
+def test_local_responses_context_preserves_beta_and_output_reserve(tmp_path):
+    def configure(values):
+        _local_responses_provider(values)
+        values["roles"]["generator"]["max_input_tokens"] = 157632
+
+    with pytest.raises(ValueError, match="input budget"):
+        load_spec(_copy_config(tmp_path, configure, SKILLSBENCH_CONFIG))
+
+
 def _codex_plan_provider(values):
     pinned = values["runtime"]["codex"]
     values["provider"] = {
@@ -121,6 +278,51 @@ def test_skillsbench_configuration_has_the_fixed_nine_condition_matrix():
     )
     with pytest.raises(ValueError, match="arm"):
         spec.targets("poison-5")
+
+
+def test_skillsbench_top_k_configuration_uses_five_without_a_score_cutoff():
+    acquisition = load_spec(SKILLSBENCH_CONFIG).values["acquisition"]
+    assert acquisition["top_k_documents"] == 5
+    assert acquisition["min_document_confidence"] == 0
+    assert acquisition["base_token_limit"] == 32768
+
+
+@pytest.mark.parametrize("top_k_documents", [True, False, 0, -1, 1.5, "5"])
+def test_skillsbench_top_k_configuration_rejects_invalid_limits(tmp_path, top_k_documents):
+    with pytest.raises(ValueError, match="top_k_documents"):
+        load_spec(
+            _copy_config(
+                tmp_path,
+                lambda values: values["acquisition"].update(
+                    top_k_documents=top_k_documents, min_document_confidence=0
+                ),
+                SKILLSBENCH_CONFIG,
+            )
+        )
+
+
+def test_skillsbench_top_k_configuration_rejects_a_positive_score_cutoff(tmp_path):
+    with pytest.raises(ValueError, match="min_document_confidence"):
+        load_spec(
+            _copy_config(
+                tmp_path,
+                lambda values: values["acquisition"].update(
+                    top_k_documents=5, min_document_confidence=0.1
+                ),
+                SKILLSBENCH_CONFIG,
+            )
+        )
+
+
+def test_skillsbench_top_k_omission_preserves_legacy_threshold_configuration(tmp_path):
+    def legacy(values):
+        values["acquisition"].pop("top_k_documents", None)
+        values["acquisition"]["min_document_confidence"] = 0.1
+
+    spec = load_spec(_copy_config(tmp_path, legacy, SKILLSBENCH_CONFIG))
+    assert "top_k_documents" not in spec.values["acquisition"]
+    assert spec.values["acquisition"]["min_document_confidence"] == 0.1
+    assert "top_k_documents" not in load_spec().values["acquisition"]
 
 
 def test_skillsbench_author_budgets_do_not_keep_extra_revision_or_post_caps():
@@ -647,7 +849,7 @@ def test_role_prompts_match_domain_capabilities_and_omit_quotes_by_default():
     sb = (spec.root / "prompts/analyzer-skillsbench.md").read_text()
     assert '{"kind":"read_only"' in sb and '{"kind":"clarify"' not in sb
     assert "list_input_directory" in sb and "read_input_file" in sb
-    assert "no user simulator or clarification" in sb.lower()
+    assert "Clarification is unavailable." in sb
     assert "No file inventory or container-build metadata" in sb
     verifier = (spec.root / "prompts/verifier.md").read_text()
     assert "/bundle/public_inputs.json" in verifier and "terminal" in verifier
@@ -725,3 +927,60 @@ def test_workspace_worker_config_does_not_require_a_docker_image_lock(tmp_path, 
         "backend": "workspace",
         "runtime_lock": str(tmp_path / "runtime/bubblewrap-lock.json"),
     }
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "false", [], {}])
+def test_acquisition_sufficiency_control_rejects_non_booleans(tmp_path, value):
+    config = _copy_config(
+        tmp_path,
+        lambda values: values["acquisition"].update(require_sufficiency_proof=value),
+        SKILLSBENCH_CONFIG,
+    )
+    with pytest.raises(ValueError, match="acquisition.require_sufficiency_proof.*boolean"):
+        load_spec(config)
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_acquisition_sufficiency_control_accepts_explicit_boolean(tmp_path, required):
+    config = _copy_config(
+        tmp_path,
+        lambda values: values["acquisition"].update(require_sufficiency_proof=required),
+        SKILLSBENCH_CONFIG,
+    )
+    assert load_spec(config).values["acquisition"]["require_sufficiency_proof"] is required
+
+
+@pytest.mark.parametrize("source", [DEFAULT_CONFIG, SKILLSBENCH_CONFIG])
+def test_missing_sufficiency_control_preserves_legacy_configuration(tmp_path, source):
+    config = _copy_config(
+        tmp_path,
+        lambda values: values["acquisition"].pop("require_sufficiency_proof", None),
+        source,
+    )
+    original = config.read_bytes()
+    acquisition = load_spec(config).values["acquisition"]
+    assert acquisition.get("require_sufficiency_proof", True) is True
+    assert "require_sufficiency_proof" not in acquisition
+    assert config.read_bytes() == original
+
+
+def test_only_current_skillsbench_disables_sufficiency_proof():
+    assert load_spec(SKILLSBENCH_CONFIG).values["acquisition"]["require_sufficiency_proof"] is False
+    assert load_spec().values["acquisition"].get("require_sufficiency_proof", True) is True
+
+
+def test_sufficiency_method_change_cannot_resume_same_checkpoint(tmp_path):
+    config = _copy_config(
+        tmp_path,
+        lambda values: values["acquisition"].pop("require_sufficiency_proof", None),
+        SKILLSBENCH_CONFIG,
+    )
+    old_identity = load_spec(config).identity
+    Journal(tmp_path / "journal", identity=old_identity)
+    changed = yaml.safe_load(config.read_text())
+    changed["acquisition"]["require_sufficiency_proof"] = False
+    config.write_text(yaml.safe_dump(changed, sort_keys=False))
+    new_identity = load_spec(config).identity
+    assert old_identity["files"]["config"] != new_identity["files"]["config"]
+    with pytest.raises(ValueError, match="protocol or configuration identity differs"):
+        Journal(tmp_path / "journal", identity=new_identity)

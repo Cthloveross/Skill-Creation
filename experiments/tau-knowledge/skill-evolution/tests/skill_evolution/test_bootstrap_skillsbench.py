@@ -53,12 +53,17 @@ def bootstrap_cli(monkeypatch, tmp_path):
 
     calls = []
 
-    def run(command, path):
+    def run(command, path, **kwargs):
         calls.append(command)
         path.write_text("completed\n")
         if "--docker" in command:
             template = command[command.index("--runtime-lock") + 1]
-            for task in values["tasks"]["selected"]:
+            selected = (
+                [command[index + 1] for index, part in enumerate(command) if part == "--task"]
+                if "--task" in command
+                else values["tasks"]["selected"]
+            )
+            for task in selected:
                 lock = Path(template.replace("{task_id}", task))
                 lock.parent.mkdir(parents=True, exist_ok=True)
                 lock.write_text(f'{{"task_id":"{task}"}}')
@@ -127,8 +132,8 @@ def test_source_drift_during_preparation_is_rejected(bootstrap_cli, monkeypatch)
     module, root, _calls = bootstrap_cli
     run = module._run
 
-    def mutate(command, path):
-        run(command, path)
+    def mutate(command, path, **kwargs):
+        run(command, path, **kwargs)
         if "--docker" in command:
             config = root / "configs/skillsbench.yaml"
             config.write_text(config.read_text() + "changed: true\n")
@@ -192,8 +197,8 @@ def test_failed_build_keeps_reusable_locks_but_no_published_configuration(
     module, root, _calls = bootstrap_cli
     run = module._run
 
-    def fail(command, path):
-        run(command, path)
+    def fail(command, path, **kwargs):
+        run(command, path, **kwargs)
         if "--docker" in command:
             raise subprocess.CalledProcessError(1, command)
 
@@ -237,8 +242,8 @@ def test_failed_source_update_keeps_original_active_binding(bootstrap_cli, monke
     canonical.write_text(canonical.read_text() + "source_update: true\n")
     run = module._run
 
-    def fail(command, path):
-        run(command, path)
+    def fail(command, path, **kwargs):
+        run(command, path, **kwargs)
         if "--docker" in command:
             raise subprocess.CalledProcessError(1, command)
 
@@ -370,3 +375,113 @@ def test_real_spec_accepts_local_gpu_and_locks_without_changing_frozen_matrix(tm
     assert local.values["provider"] == canonical.values["provider"]
     assert local.identity["identity_hash"] != canonical.identity["identity_hash"]
     assert (EXPERIMENT_ROOT / module.MATRIX_MANIFEST).read_bytes() == frozen_matrix
+
+
+def test_runtime_only_subset_isolated_from_full_preparation_binding(bootstrap_cli):
+    module, root, calls = bootstrap_cli
+    full = module.bootstrap("0", 8, root)
+    full_path = root / module.SETUP / "binding.json"
+    original = full_path.read_bytes()
+    original_config = (root / full["config_path"]).read_bytes()
+    calls.clear()
+    tasks = ["task-003", "task-001"]
+    partial = module.bootstrap(None, 8, root, tasks=tasks, runtime_only=True)
+    assert partial["schema"] == module.PARTIAL_SCHEMA
+    assert partial["scope"] == {"tasks": ["task-001", "task-003"], "runtime_only": True}
+    assert len(partial["runtime_locks"]) == 2
+    assert partial["ready"] is False
+    assert partial["config_path"] != full["config_path"]
+    assert full_path.read_bytes() == original
+    assert (root / full["config_path"]).read_bytes() == original_config
+    config = yaml.safe_load((root / partial["config_path"]).read_text())
+    assert len(config["tasks"]["selected"]) == 85, "subset setup must not relax the frozen spec"
+    assert not any(call[0] == "service-start" for call in calls)
+    assert not any("--all-indices" in call or "--pool" in call for call in calls)
+    assert not any("embedding-requirements.txt" in argument for call in calls for argument in call)
+    tokenizer = next(call for call in calls if "Tokenizer.from_file" in " ".join(call))
+    assert tokenizer[-2:] == ["Qwen/Qwen3-Embedding-4B", "pinned-revision"]
+    build = next(call for call in calls if "--docker" in call)
+    assert [build[index + 1] for index, item in enumerate(build) if item == "--task"] == [
+        "task-001",
+        "task-003",
+    ]
+    assert module.check_binding(root) == full
+    assert module.check_binding(root, tasks=tasks, runtime_only=True) == partial
+    previous = list(calls)
+    assert module.bootstrap(None, 8, root, tasks=list(reversed(tasks)), runtime_only=True)["reused"]
+    assert calls == previous
+
+
+def test_runtime_only_does_not_publish_a_full_binding(bootstrap_cli):
+    module, root, _calls = bootstrap_cli
+    binding = module.bootstrap(None, 8, root, tasks=["task-000"], runtime_only=True)
+    assert binding["scope"]["runtime_only"]
+    assert not (root / module.SETUP / "binding.json").exists()
+    with pytest.raises(FileNotFoundError):
+        module.check_binding(root)
+
+
+@pytest.mark.parametrize("tasks", [[], ["unknown"], ["task-001", "task-001"]])
+def test_invalid_subset_fails_before_any_preparation(bootstrap_cli, tasks):
+    module, root, calls = bootstrap_cli
+    with pytest.raises(ValueError, match="task_selection_invalid"):
+        module.bootstrap(None, 1, root, tasks=tasks, runtime_only=True)
+    assert calls == []
+
+
+def test_bootstrap_timeout_never_publishes_success_binding(bootstrap_cli, monkeypatch):
+    module, root, _calls = bootstrap_cli
+    original_run = module._run
+    recorded = []
+
+    def bounded(command, path, *, timeout):
+        recorded.append((command, timeout))
+        if "--docker" in command:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return original_run(command, path, timeout=timeout)
+
+    monkeypatch.setattr(module, "_run", bounded)
+    with pytest.raises(subprocess.TimeoutExpired):
+        module.bootstrap(None, 1, root, tasks=["task-000"], runtime_only=True, stage_timeout=90)
+    assert recorded[0][1] == 10 and recorded[1][1] == 30
+    assert recorded[-1][1] == 90
+    assert not (root / module.SETUP / "binding.json").exists()
+    assert not list((root / module.SETUP / "partial-bindings").glob("*.json"))
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
+def test_bootstrap_requires_finite_positive_stage_timeout(bootstrap_cli, timeout):
+    module, root, calls = bootstrap_cli
+    with pytest.raises(ValueError, match="stage-timeout"):
+        module.bootstrap(None, 1, root, runtime_only=True, stage_timeout=timeout)
+    assert calls == []
+
+
+def test_runtime_only_tokenizer_program_uses_existing_pinned_snapshot_without_network(
+    bootstrap_cli, monkeypatch, tmp_path
+):
+    import os
+
+    from tau_skill_evolution.preparation import run_preparation
+    from tokenizers import Tokenizer, models
+
+    module, _, _ = bootstrap_cli
+    cache = tmp_path / "huggingface"
+    snapshot = cache / "hub/models--Qwen--Qwen3-Embedding-4B/snapshots/pinned-revision"
+    snapshot.mkdir(parents=True)
+    path = snapshot / "tokenizer.json"
+    Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")).save(str(path))
+    original = path.read_bytes()
+    run_preparation(
+        [
+            module.sys.executable,
+            "-c",
+            module.TOKENIZER_PREPARATION,
+            "Qwen/Qwen3-Embedding-4B",
+            "pinned-revision",
+        ],
+        timeout=3,
+        check=True,
+        env={**os.environ, "HF_HOME": str(cache)},
+    )
+    assert path.read_bytes() == original

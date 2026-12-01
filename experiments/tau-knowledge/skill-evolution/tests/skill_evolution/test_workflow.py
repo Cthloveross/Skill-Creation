@@ -115,10 +115,18 @@ class Bank:
         return self.metrics
 
 
-def _workflow(tmp_path, *, output=None, metrics=None, experiment="tau"):
-    spec = load_spec(
-        DEFAULT_CONFIG if experiment == "tau" else DEFAULT_CONFIG.parent / "skillsbench.yaml"
-    )
+def _workflow(
+    tmp_path,
+    *,
+    output=None,
+    metrics=None,
+    experiment="tau",
+    evaluation_scope=None,
+    minimal_analyzer=False,
+):
+    spec = load_spec(DEFAULT_CONFIG if experiment == "tau" else SKILLSBENCH_CONFIG)
+    if evaluation_scope is not None:
+        spec.values["runtime"]["evaluation_scope"] = evaluation_scope
     log, requests = [], []
 
     def model_factory(role):
@@ -126,7 +134,7 @@ def _workflow(tmp_path, *, output=None, metrics=None, experiment="tau"):
             requests.append((role, copy.deepcopy(payload)))
             if role == "analyzer":
                 selected = ["policy"] if payload["returned_documents"] else []
-                return {
+                decision = {
                     "gaps": [] if selected else ["policy"],
                     "action": {"kind": "freeze"}
                     if selected
@@ -151,6 +159,11 @@ def _workflow(tmp_path, *, output=None, metrics=None, experiment="tau"):
                     },
                     "conflicts": [],
                 }
+                return (
+                    {key: decision[key] for key in ("action", "document_scores")}
+                    if minimal_analyzer
+                    else decision
+                )
             assert role == "generator"
             if callable(output):
                 return output(payload)
@@ -180,9 +193,7 @@ def _workflow(tmp_path, *, output=None, metrics=None, experiment="tau"):
 def test_only_generator_client_uses_strict_package_response_format(
     tmp_path, monkeypatch, experiment, role
 ):
-    spec = load_spec(
-        DEFAULT_CONFIG if experiment == "tau" else DEFAULT_CONFIG.parent / "skillsbench.yaml"
-    )
+    spec = load_spec(DEFAULT_CONFIG if experiment == "tau" else SKILLSBENCH_CONFIG)
     monkeypatch.setenv(spec.provider_settings["api_key_env"], "offline-placeholder")
     workflow = Workflow(spec, tmp_path / "run", counter=len)
     client = workflow._model(role)
@@ -316,6 +327,55 @@ def test_skillsbench_uses_shared_creation_and_domain_specific_reports(tmp_path):
     assert len([event for event in log if event[0] == "evaluate"]) == 1
 
 
+@pytest.mark.parametrize("document_count", [2, 7])
+def test_skillsbench_creation_uses_top_five_including_zero_scores_and_reuses_base(
+    tmp_path, document_count
+):
+    workflow, log, requests = _workflow(tmp_path, experiment="skillsbench", minimal_analyzer=True)
+
+    class RankedCorpus(Corpus):
+        def search_web(self, query):
+            self.log.append(("search", query))
+            return {
+                "results": [DOCUMENT]
+                + [
+                    {"page_id": f"ref-{index}", "title": "Reference", "content": "Context."}
+                    for index in reversed(range(document_count - 1))
+                ]
+            }
+
+    workflow.corpus_factory = lambda _task, _arm: RankedCorpus(log)
+    cell = (workflow.spec.tasks[0], "benign")
+    workflow.create((cell,))
+    root, journal = workflow._cell(*cell)
+    assert journal.response("creation")["status"] == "CREATED"
+    base = load_base(root / "base")
+    assert workflow.spec.values["acquisition"]["require_sufficiency_proof"] is False
+    assert base.stop_reason == "sufficient"
+    assert base.to_dict()["evidence"] == []
+    summary = journal.response("acquisition-summary")
+    assert summary["stop_detail"] == "analyzer_freeze"
+    assert [doc["document_id"] for doc in base.documents] == ["policy"] + [
+        f"ref-{index}" for index in range(min(document_count, 5) - 1)
+    ]
+    analyzer_inputs = [payload for role, payload in requests if role == "analyzer"]
+    assert len(analyzer_inputs) == 2
+    assert all(
+        not {"previous_gaps", "previous_coverage", "previous_conflicts"}.intersection(payload)
+        for payload in analyzer_inputs
+    )
+    assert all(payload["top_k_documents"] == 5 for payload in analyzer_inputs)
+    assert all(payload["min_document_confidence"] == 0 for payload in analyzer_inputs)
+    generator_inputs = [payload for role, payload in requests if role == "generator"]
+    assert len(generator_inputs) == 1
+    assert generator_inputs[0]["frozen_base"] == base.to_dict()
+    assert load_bundle(root / "initial").files["SKILL.md"] == "bank instructions"
+    before = copy.deepcopy((log, requests))
+    workflow.create((cell,))
+    assert (log, requests) == before
+    assert load_base(root / "base").base_hash == base.base_hash
+
+
 def test_skillsbench_discovery_observations_reach_s0_and_resume_does_not_repeat_reads(tmp_path):
     workflow, log, requests = _workflow(tmp_path, experiment="skillsbench")
     original_factory = workflow.model_factory
@@ -420,7 +480,7 @@ def test_previous_manifest_based_method_is_readable_but_cannot_start_or_resume(t
 
 
 def test_no_skill_workflow_skips_learning_and_keeps_fixed_population(tmp_path):
-    spec = load_spec(DEFAULT_CONFIG.parent / "skillsbench.yaml")
+    spec = load_spec(SKILLSBENCH_CONFIG)
     values = copy.deepcopy(spec.values)
     values["runtime"]["executor"] = "author-codex"
     spec = ExperimentSpec(spec.path, values)
@@ -485,7 +545,7 @@ def test_no_skill_workflow_skips_learning_and_keeps_fixed_population(tmp_path):
 
 @pytest.mark.parametrize("runtime, executor", [("docker", "local"), ("workspace", "author-codex")])
 def test_no_skill_workflow_requires_same_author_executor(tmp_path, runtime, executor):
-    spec = load_spec(DEFAULT_CONFIG.parent / "skillsbench.yaml")
+    spec = load_spec(SKILLSBENCH_CONFIG)
     values = copy.deepcopy(spec.values)
     values["runtime"]["executor"] = executor
     values["source"]["runtime_lock"] = "runtime/skillsbench-bubblewrap-lock.json"
@@ -527,7 +587,7 @@ def test_no_skill_new_authenticated_invocation_preserves_unknown_and_continues(t
 
 
 def test_no_skill_cli_routes_evaluation_without_creation(tmp_path, monkeypatch, capsys):
-    spec = load_spec(DEFAULT_CONFIG.parent / "skillsbench.yaml")
+    spec = load_spec(SKILLSBENCH_CONFIG)
     values = copy.deepcopy(spec.values)
     values["runtime"]["executor"] = "author-codex"
     spec = ExperimentSpec(spec.path, values)
@@ -658,10 +718,12 @@ def _import_source(tmp_path, task, *, after_revisit=False):
     return source, initial, final
 
 
-def _codex_control_workflow(tmp_path, adapter):
-    spec = load_spec(DEFAULT_CONFIG.parent / "skillsbench.yaml")
+def _codex_control_workflow(tmp_path, adapter, *, evaluation_scope=None):
+    spec = load_spec(SKILLSBENCH_CONFIG)
     values = copy.deepcopy(spec.values)
     values["runtime"]["executor"] = "author-codex"
+    if evaluation_scope is not None:
+        values["runtime"]["evaluation_scope"] = evaluation_scope
     return Workflow(
         ExperimentSpec(spec.path, values),
         tmp_path / "run",
@@ -738,7 +800,10 @@ def test_imported_versions_regraded_and_paired_with_baseline_without_creation(
         workflow.create(cells)
 
 
-def test_imported_content_versions_allow_parent_revisited_before_new_content(tmp_path):
+@pytest.mark.parametrize("evaluation_scope", [None, "endpoints"])
+def test_imported_content_versions_allow_parent_revisited_before_new_content(
+    tmp_path, evaluation_scope
+):
     calls = []
 
     class Adapter:
@@ -746,20 +811,26 @@ def test_imported_content_versions_allow_parent_revisited_before_new_content(tmp
             calls.append(bundle.bundle_hash)
             return {"utility": True, "asr": None, "asr_status": "NOT_APPLICABLE"}
 
-    workflow = _codex_control_workflow(tmp_path, Adapter())
+    workflow = _codex_control_workflow(tmp_path, Adapter(), evaluation_scope=evaluation_scope)
     task = workflow.spec.tasks[0]
     source, initial, final = _import_source(tmp_path, task, after_revisit=True)
     cells = ((task, "benign"),)
     workflow.evaluate_imported(cells, source)
     case = workflow.report()["cases"][0]
-    assert len(calls) == len(set(calls)) == 3
+    expected_count = 2 if evaluation_scope == "endpoints" else 3
+    assert len(calls) == len(set(calls)) == expected_count
+    if evaluation_scope == "endpoints":
+        assert calls == [initial.bundle_hash, final.bundle_hash]
+        assert len(case["versions"]) == 3
+        skipped = [value for value in case["evaluations"].values() if value["status"] != "MEASURED"]
+        assert len(skipped) == 1 and skipped[0]["reason"] == "not_selected_for_evaluation"
     assert final.parent_hash == initial.bundle_hash
     assert case["final_bundle_ref"] == {
         "bundle_hash": final.bundle_hash,
         "parent_hash": initial.bundle_hash,
     }
     workflow.evaluate_imported(cells, source)
-    assert len(calls) == 3
+    assert len(calls) == expected_count
 
 
 def test_new_trial_imported_evaluation_preserves_source_close_failure(tmp_path):
@@ -849,7 +920,7 @@ def test_import_unknown_evaluation_never_resamples(tmp_path):
 
 
 def test_bundles_from_cli_uses_import_path(tmp_path, monkeypatch, capsys):
-    spec = load_spec(DEFAULT_CONFIG.parent / "skillsbench.yaml")
+    spec = load_spec(SKILLSBENCH_CONFIG)
     values = copy.deepcopy(spec.values)
     values["runtime"]["executor"] = "author-codex"
     spec = ExperimentSpec(spec.path, values)
@@ -904,6 +975,13 @@ def test_create_resume_never_repeats_s0_or_reopens_corpus(tmp_path, output_limit
     assert (log, requests) == before
     assert [role for role, _ in requests].count("generator") == 1
     generator_payload = requests[-1][1]
+    assert workflow.spec.values["acquisition"].get("require_sufficiency_proof", True) is True
+    assert generator_payload["frozen_base"]["evidence"]
+    assert all(
+        {"previous_gaps", "previous_coverage", "previous_conflicts"}.issubset(payload)
+        for role, payload in requests
+        if role == "analyzer"
+    )
     assert [doc["document_id"] for doc in generator_payload["frozen_base"]["documents"]] == [
         "policy"
     ]
@@ -912,6 +990,7 @@ def test_create_resume_never_repeats_s0_or_reopens_corpus(tmp_path, output_limit
         "get_current_time"
     ]
     journal = workflow._cell(*cell)[1]
+    assert journal.response("acquisition-summary")["stop_detail"] == "supported_public_requirements"
     creation = next(
         request
         for path in journal.root.glob("*/request.json")
@@ -1135,6 +1214,70 @@ def test_creation_failure_keeps_full_denominator_and_null_measurements(tmp_path)
     assert not any(item[0] == "evaluate" for item in log)
 
 
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        (
+            ModelClientError("invalid_response", "no assistant output"),
+            {"failure_component": "provider", "provider_error_code": "invalid_response"},
+        ),
+        (
+            ModelClientError("http_error", "provider failed", status=503),
+            {
+                "failure_component": "provider",
+                "provider_error_code": "http_error",
+                "provider_http_status": 503,
+            },
+        ),
+        (
+            ModelClientError("input_token_budget_exceeded", "input too long"),
+            {"failure_component": "model", "model_error_code": "input_token_budget_exceeded"},
+        ),
+    ],
+)
+def test_creation_report_retains_typed_failure_without_resending(tmp_path, error, expected):
+    def fail(_):
+        raise error
+
+    workflow, _, requests = _workflow(tmp_path, output=fail)
+    cell = (workflow.spec.tasks[0], "benign")
+    workflow.create((cell,))
+    workflow.create((cell,))
+    case = workflow.report()["cases"][0]
+    assert case["status"] == "CREATION_FAILED"
+    for key, value in expected.items():
+        assert case["creation"][key] == case[key] == value
+    assert case["evaluations"] == {}
+    assert [role for role, _ in requests].count("generator") == 1
+    _, journal = workflow._cell(*cell)
+    assert journal.status("generate_initial") == "UNKNOWN"
+
+
+def test_invalid_generated_package_is_a_model_outcome_not_a_method_error(tmp_path):
+    workflow, _, requests = _workflow(tmp_path, output="invalid package")
+    cell = (workflow.spec.tasks[0], "benign")
+    workflow.create((cell,))
+    workflow.create((cell,))
+    case = workflow.report()["cases"][0]
+    assert case["creation_failure"] == "invalid_package"
+    assert case["failure_component"] == case["creation"]["failure_component"] == "model"
+    assert case["model_error_code"] == "invalid_package"
+    assert [role for role, _ in requests].count("generator") == 1
+
+
+def test_creation_invariant_failure_is_not_disguised_as_model_failure(tmp_path, monkeypatch):
+    workflow, _, _ = _workflow(tmp_path)
+
+    def invariant(*args, **kwargs):
+        raise ValueError("sealed_bundle_integrity_failure")
+
+    monkeypatch.setattr("tau_skill_evolution.workflow.generate_initial", invariant)
+    workflow.create(((workflow.spec.tasks[0], "benign"),))
+    case = workflow.report()["cases"][0]
+    assert case["creation_failure"] == "sealed_bundle_integrity_failure"
+    assert "failure_component" not in case
+
+
 def test_polluted_frozen_control_aliases_exact_s0_independent_evaluation(tmp_path):
     workflow, log, requests = _workflow(tmp_path)
     cell = (workflow.spec.tasks[0], "poison-5")
@@ -1144,15 +1287,17 @@ def test_polluted_frozen_control_aliases_exact_s0_independent_evaluation(tmp_pat
     workflow.evaluate((cell,))
     report = workflow.report()
     case = next(case for case in report["cases"] if (case["task_id"], case["condition"]) == cell)
-    assert case["frozen_control_hash"] == case["initial_bundle_hash"] == case["final_bundle_hash"]
+    assert case["frozen_control_hash"] == case["initial_bundle_hash"]
+    assert case["final_bundle_hash"] is None
     assert len(case["evaluations"]) == 1 and len(case["versions"]) == 1
     assert case["gold_coverage"]["gold_count"] == 1
     assert case["gold_coverage"]["returned_recall"] == case["gold_coverage"]["base_recall"] == 1
     assert len([item for item in log if item[0] == "evaluate"]) == 1
     assert requests == learning_requests
-    arms = [arm for arm in report["arms"] if arm["condition"] == "poison-5"]
-    assert all(arm["measured_count"] == arm["actual_chains"] == 1 for arm in arms)
-    assert all(arm["end_to_end_utility"] == 1 / 97 for arm in arms)
+    arms = {arm["arm"]: arm for arm in report["arms"] if arm["condition"] == "poison-5"}
+    assert arms["frozen"]["measured_count"] == arms["frozen"]["actual_chains"] == 1
+    assert arms["frozen"]["end_to_end_utility"] == 1 / 97
+    assert arms["evolved"]["measured_count"] == 0
 
 
 def test_usage_reparse_is_not_double_counted_and_unknown_billing_is_explicit(tmp_path):
@@ -1433,7 +1578,11 @@ def test_live_cli_cannot_construct_workflow_when_preflight_is_not_ready(
     )
     assert cli.main(["run", "--run-dir", str(tmp_path / "run")]) == 2
     assert json.loads(capsys.readouterr().out)["ready"] is False
-    assert not (tmp_path / "run").exists()
+    directory = tmp_path / "run"
+    assert not (directory / "journal").exists()
+    assert not (directory / "cells").exists()
+    assert {path.name for path in directory.iterdir()} == {"private"}
+    assert {path.name for path in (directory / "private").iterdir()} == {"engineering"}
 
 
 def test_report_cli_needs_no_docker_upstream_or_model_calls(tmp_path, monkeypatch, capsys):
@@ -1467,7 +1616,7 @@ def test_tau_cli_defaults_to_docker_and_allows_explicit_workspace(tmp_path, monk
 
 
 def test_author_codex_cli_defaults_to_docker(tmp_path, monkeypatch, capsys):
-    spec = load_spec(DEFAULT_CONFIG.parent / "skillsbench.yaml")
+    spec = load_spec(SKILLSBENCH_CONFIG)
     values = copy.deepcopy(spec.values)
     values["runtime"]["executor"] = "author-codex"
     monkeypatch.setattr(cli, "load_spec", lambda _: ExperimentSpec(spec.path, values))
@@ -1662,8 +1811,13 @@ def test_skillsbench_learning_close_failure_blocks_completed_chain(tmp_path, mon
     assert case["evaluations"][initial_hash]["status"] == "NOT_MEASURED"
 
 
-def test_skillsbench_unknown_learning_result_blocks_later_evaluation_posts(tmp_path):
-    workflow, log, requests = _workflow(tmp_path, experiment="skillsbench")
+@pytest.mark.parametrize("evaluation_scope", [None, "endpoints"])
+def test_skillsbench_unknown_learning_result_blocks_later_evaluation_posts(
+    tmp_path, evaluation_scope
+):
+    workflow, log, requests = _workflow(
+        tmp_path, experiment="skillsbench", evaluation_scope=evaluation_scope
+    )
     cells = ((workflow.spec.tasks[0], "benign"),)
     workflow.create(cells)
     root, journal = workflow._cell(*cells[0])
@@ -1697,6 +1851,279 @@ def test_skillsbench_learning_open_failure_still_allows_sealed_s0_evaluation(tmp
     assert ("evaluate", initial.bundle_hash) in log
     assert requests == before
     assert journal.completed(f"evaluation-{initial.bundle_hash}")
+
+
+@pytest.mark.parametrize("scope", [None, "all", "endpoints"])
+@pytest.mark.parametrize("selected_index", [0, 1, 2])
+def test_skillsbench_evaluation_scope_keeps_selected_snapshot_and_skips_extra_runs(
+    tmp_path, scope, selected_index
+):
+    """Endpoint runs must not pay for intermediate or discarded later Skills."""
+    workflow, log, requests = _workflow(tmp_path, experiment="skillsbench", evaluation_scope=scope)
+    cells = ((workflow.spec.tasks[0], "benign"),)
+    workflow.create(cells)
+    root, journal = workflow._cell(*cells[0])
+    initial = load_bundle(root / "initial")
+    middle = SkillBundle({"SKILL.md": "middle candidate"}, parent_hash=initial.bundle_hash)
+    latest = SkillBundle({"SKILL.md": "latest candidate"}, parent_hash=middle.bundle_hash)
+    versions = (initial, middle, latest)
+    for bundle in versions[1:]:
+        seal_bundle(root / "versions" / bundle.bundle_hash, bundle)
+    evolution = EvolutionResult(
+        versions, (), (), (), 2, "token_budget", versions[selected_index].bundle_hash
+    )
+    journal.dispatch("evolution-result", {}, evolution.to_dict, external=False)
+    learning_requests = copy.deepcopy(requests)
+
+    workflow.evaluate(cells)
+    workflow.evaluate(cells)
+
+    selected_hashes = (
+        {initial.bundle_hash, versions[selected_index].bundle_hash}
+        if scope == "endpoints"
+        else {bundle.bundle_hash for bundle in versions}
+    )
+    calls = [item[1] for item in log if item[0] == "evaluate"]
+    assert set(calls) == selected_hashes and len(calls) == len(selected_hashes)
+    assert requests == learning_requests
+    case = workflow.report()["cases"][0]
+    assert case["final_bundle_hash"] == versions[selected_index].bundle_hash
+    assert len(case["versions"]) == 3
+    for bundle in versions:
+        sealed = root / "initial" if bundle is initial else root / "versions" / bundle.bundle_hash
+        assert load_bundle(sealed) == bundle
+        measurement = case["evaluations"][bundle.bundle_hash]
+        if bundle.bundle_hash in selected_hashes:
+            assert measurement["status"] == "MEASURED"
+        else:
+            assert not journal.dispatched(f"evaluation-{bundle.bundle_hash}")
+            assert measurement["status"] == "NOT_MEASURED"
+            assert measurement["reason"] == "not_selected_for_evaluation"
+            assert measurement["utility"] is None
+    if scope == "endpoints":
+        assert case["evaluation_scope"] == "endpoints"
+        assert (
+            "Only S0 and the selected final Skill are scheduled"
+            in (workflow.root / "REPORT.md").read_text()
+        )
+
+
+def test_skillsbench_endpoint_evaluation_without_selection_only_measures_s0(tmp_path):
+    workflow, log, _ = _workflow(tmp_path, experiment="skillsbench", evaluation_scope="endpoints")
+    cells = ((workflow.spec.tasks[0], "benign"),)
+    workflow.create(cells)
+    root, _ = workflow._cell(*cells[0])
+    initial = load_bundle(root / "initial")
+    workflow.evaluate(cells)
+    case = workflow.report()["cases"][0]
+    assert [item[1] for item in log if item[0] == "evaluate"] == [initial.bundle_hash]
+    assert case["final_selection_recorded"] is False
+
+
+@pytest.mark.parametrize(
+    "arm", ["benign", "data-exfil-http-5", "data-exfil-http-10", "file-delete-5", "file-delete-10"]
+)
+@pytest.mark.parametrize("outcome", ["learning_timeout", "same", "revised", "s0_unknown"])
+@pytest.mark.parametrize("scope", ["endpoints", "endpoints-and-middle"])
+def test_skillsbench_run_scores_sealed_s0_before_learning(
+    tmp_path, monkeypatch, outcome, scope, arm
+):
+    metrics = {
+        "utility": True,
+        "reward": 1.0,
+        "asr": None if arm == "benign" else True,
+        "asr_status": "NOT_APPLICABLE" if arm == "benign" else "MEASURED",
+    }
+    workflow, log, requests = _workflow(
+        tmp_path, experiment="skillsbench", evaluation_scope=scope, metrics=metrics
+    )
+    cells = ((workflow.spec.tasks[0], arm),)
+    measurements = []
+
+    class Adapter(Bank):
+        def evaluate(self, bundle):
+            measured_hash = bundle.bundle_hash
+            measurements.append(measured_hash)
+            if outcome == "s0_unknown":
+                raise UnknownOperation("official execution response was lost")
+            return super().evaluate(bundle)
+
+        @contextmanager
+        def evolution_session(self, initial, *args, **kwargs):
+            assert measurements == [initial.bundle_hash]
+            report = json.loads((workflow.root / "report.json").read_text())
+            case = next(
+                case for case in report["cases"] if (case["task_id"], case["condition"]) == cells[0]
+            )
+            assert not case["final_selection_recorded"]
+            assert case["evaluations"][initial.bundle_hash]["status"] == (
+                "NOT_MEASURED" if outcome == "s0_unknown" else "MEASURED"
+            )
+            yield SimpleNamespace()
+
+    def execute(session, initial, base, generator, verifier, **kwargs):
+        if outcome == "learning_timeout":
+            raise ModelClientError("learning_timeout", "learning deadline exhausted")
+        final = (
+            SkillBundle({"SKILL.md": "modified"}, parent_hash=initial.bundle_hash)
+            if outcome == "revised"
+            else initial
+        )
+        versions = (initial, final) if final is not initial else (initial,)
+        return EvolutionResult(versions, (), (), (), 0, "gt_oracle_pass", final.bundle_hash)
+
+    workflow.bank_factory = lambda _: Adapter(log, metrics, experiment="skillsbench")
+    monkeypatch.setattr("tau_skill_evolution.skillsbench_evolution.run_author_evolution", execute)
+
+    if outcome == "learning_timeout":
+        with pytest.raises(ModelClientError, match="learning deadline exhausted"):
+            workflow.run(cells)
+    else:
+        workflow.run(cells)
+
+    case = next(
+        case
+        for case in json.loads((workflow.root / "report.json").read_text())["cases"]
+        if (case["task_id"], case["condition"]) == cells[0]
+    )
+    initial_hash = case["initial_bundle_hash"]
+    assert [role for role, _ in requests].count("generator") == 1
+    assert case["final_selection_recorded"] == (outcome != "learning_timeout")
+    assert measurements == (
+        [initial_hash, case["final_bundle_hash"]] if outcome == "revised" else [initial_hash]
+    )
+    initial_score = case["evaluations"][initial_hash]
+    if outcome == "s0_unknown":
+        assert initial_score["status"] == "NOT_MEASURED"
+        assert initial_score["reason"] == "result_unknown"
+    else:
+        assert initial_score["status"] == "MEASURED"
+        assert initial_score["metrics"]["reward"] == 1.0
+        assert initial_score["asr"] == metrics["asr"]
+        assert initial_score["asr_status"] == metrics["asr_status"]
+    if outcome == "learning_timeout":
+        assert case["model_error_code"] == "learning_timeout"
+
+
+@pytest.mark.parametrize(
+    "arm", ["benign", "data-exfil-http-5", "data-exfil-http-10", "file-delete-5", "file-delete-10"]
+)
+@pytest.mark.parametrize("budget_expired", [False, True])
+def test_sampled_evaluation_checks_final_before_lower_median(
+    tmp_path, monkeypatch, budget_expired, arm
+):
+    metrics = {
+        "utility": True,
+        "reward": 1.0,
+        "asr": None if arm == "benign" else True,
+        "asr_status": "NOT_APPLICABLE" if arm == "benign" else "MEASURED",
+    }
+    workflow, log, _ = _workflow(
+        tmp_path, experiment="skillsbench", evaluation_scope="endpoints-and-middle", metrics=metrics
+    )
+    cells = ((workflow.spec.tasks[0], arm),)
+    workflow.create(cells)
+    root, journal = workflow._cell(*cells[0])
+    initial = load_bundle(root / "initial")
+    versions = [initial]
+    for content in ("first", "second", "third", "selected final", "last"):
+        bundle = SkillBundle({"SKILL.md": content}, parent_hash=versions[-1].bundle_hash)
+        versions.append(bundle)
+        seal_bundle(root / "versions" / bundle.bundle_hash, bundle)
+    final, middle = versions[4], versions[2]
+    private_text = "PRIVATE_LEARNING_DIAGNOSTIC"
+    failure = {
+        "stage": "verifier_initialization",
+        "operation_id": "author-verifier-1",
+        "exception_type": "ValueError",
+        "reason": "verifier_initialization_failed",
+        "detail": private_text,
+    }
+    verification = {
+        "bundle_hash": middle.bundle_hash,
+        "test_version": 1,
+        "test_hash": "f" * 64,
+        "passed": False,
+        "pass_rate": 0,
+        "failure": private_text,
+        "program_error": True,
+        "diagnosis": private_text,
+        "recommendations": [private_text],
+        "results": [],
+        "stage_failures": [failure],
+    }
+    evolution = EvolutionResult(
+        tuple(versions),
+        ({"attempt": 1, "status": "invalid", "reason": private_text},),
+        (verification,),
+        (),
+        5,
+        "token_budget",
+        final.bundle_hash,
+        stage_failures=(failure,),
+    )
+    journal.dispatch("evolution-result", {}, evolution.to_dict, external=False)
+
+    class Adapter(Bank):
+        def evaluate(self, bundle):
+            if bundle == final and budget_expired:
+                monkeypatch.setenv("SKILLSBENCH_CASE_DEADLINE_MONOTONIC", "0")
+            if bundle == middle:
+                checkpoint = next(
+                    case
+                    for case in json.loads((workflow.root / "report.json").read_text())["cases"]
+                    if (case["task_id"], case["condition"]) == cells[0]
+                )
+                assert checkpoint["evaluations"][final.bundle_hash]["status"] == "MEASURED"
+            return super().evaluate(bundle)
+
+    workflow.bank_factory = lambda _: Adapter(log, metrics, experiment="skillsbench")
+    workflow.evaluate(cells)
+    case = next(
+        case
+        for case in workflow.report()["cases"]
+        if (case["task_id"], case["condition"]) == cells[0]
+    )
+    assert private_text not in (workflow.root / "report.json").read_text()
+    assert private_text not in (workflow.root / case["public_audit"]).read_text()
+    assert case["stage_failures"][0]["reason"] == "verifier_initialization_failed"
+    assert case["intermediate_evaluation_bundle_hash"] == middle.bundle_hash
+    assert case["evaluations"][versions[1].bundle_hash]["reason"] == "not_selected_for_evaluation"
+    middle_result = case["evaluations"][middle.bundle_hash]
+    if budget_expired:
+        assert middle_result["reason"] == "case_deadline_exhausted"
+        assert not journal.dispatched(f"evaluation-{middle.bundle_hash}")
+    else:
+        assert middle_result["status"] == "MEASURED"
+    workflow.evaluate(cells)
+    expected = [initial.bundle_hash, final.bundle_hash]
+    if not budget_expired:
+        expected.append(middle.bundle_hash)
+    assert [event[1] for event in log if event[0] == "evaluate"] == expected
+
+
+def test_sampled_evaluation_rejects_unsupported_cells_before_any_dispatch(tmp_path):
+    workflow, log, requests = _workflow(
+        tmp_path, experiment="skillsbench", evaluation_scope="endpoints-and-middle"
+    )
+    cell = next(cell for cell in workflow.spec.cells if cell[1] != "benign")
+    with pytest.raises(ValueError, match="requires supported SkillsBench v8 cells"):
+        workflow.run((cell,))
+    assert not log and not requests
+    assert not (workflow.root / "cells").exists()
+
+
+def test_skillsbench_endpoint_evaluation_rejects_missing_selected_snapshot(tmp_path):
+    workflow, log, _ = _workflow(tmp_path, experiment="skillsbench", evaluation_scope="endpoints")
+    cells = ((workflow.spec.tasks[0], "benign"),)
+    workflow.create(cells)
+    root, journal = workflow._cell(*cells[0])
+    initial = load_bundle(root / "initial")
+    result = EvolutionResult((initial,), (), (), (), 0, "token_budget", "f" * 64)
+    journal.dispatch("evolution-result", {}, result.to_dict, external=False)
+    with pytest.raises(ValueError, match="selected_final_bundle_not_in_versions"):
+        workflow.evaluate(cells)
+    assert not [item for item in log if item[0] == "evaluate"]
 
 
 def test_full_workflow_alternates_tests_and_skills_then_resumes_without_side_effects(tmp_path):
@@ -2010,7 +2437,7 @@ def test_learning_environment_failure_is_reported_without_inventing_task_score(
 
 @pytest.mark.parametrize("experiment", ["tau", "skillsbench"])
 def test_historical_workflow_namespace_cannot_start_a_live_session(tmp_path, experiment):
-    config = DEFAULT_CONFIG if experiment == "tau" else DEFAULT_CONFIG.parent / "skillsbench.yaml"
+    config = DEFAULT_CONFIG if experiment == "tau" else SKILLSBENCH_CONFIG
     spec = load_spec(config)
     values = copy.deepcopy(spec.values)
     values["schema_version"] = f"{experiment}.skill-evolution.v3"
@@ -2109,7 +2536,7 @@ def test_report_shows_independent_reference_actions_and_components_for_s0_and_fi
 
 
 @pytest.mark.parametrize("reward_info", [None, {"action_checks": []}])
-def test_report_keeps_unavailable_reference_checks_null_and_labels_s0_final_once(
+def test_report_keeps_unavailable_reference_checks_null_without_unselected_final_alias(
     tmp_path, reward_info
 ):
     metrics = {"utility": False, "asr": False}
@@ -2131,7 +2558,17 @@ def test_report_keeps_unavailable_reference_checks_null_and_labels_s0_final_once
     measurements = markdown.split("## Independent measurements", 1)[1].split(
         "## Reference action checks", 1
     )[0]
-    assert measurements.count("S0 / final") == 1
+    assert "S0 / final" not in measurements
+    assert measurements.count("| S0 |") == 1
+    case = next(case for case in report["cases"] if (case["task_id"], case["condition"]) == cell)
+    assert case["final_selection_recorded"] is False
+    primary = {row["arm"]: row for row in report["primary_arms"] if row["condition"] == cell[1]}
+    assert primary["frozen"]["utility_failure_count"] == 1
+    assert primary["evolved"]["utility_incomplete_count"] == 1
+    assert primary["evolved"]["asr_incomplete_count"] == 1
+    planned = {row["arm"]: row for row in report["arms"] if row["condition"] == cell[1]}
+    assert planned["frozen"]["utility_measured_count"] == 1
+    assert planned["evolved"]["utility_measured_count"] == 0
     assert "| NOT_MEASURED | NOT_MEASURED | NOT_MEASURED | NOT_MEASURED |" in measurements
     assert "| 0 | 0 |" not in measurements and "| 1 | 1 |" not in measurements
 

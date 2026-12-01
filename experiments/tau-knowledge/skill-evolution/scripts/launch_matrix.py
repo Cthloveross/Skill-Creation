@@ -31,10 +31,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from tau_skill_evolution.credentials import parse_expires_at
+from tau_skill_evolution.engineering import TERMINATE_GRACE_SECONDS
+
 TOKEN_FILE_ENV = "AWS_BEARER_TOKEN_BEDROCK_FILE"
 DROPPED_ENV = ("AWS_PROFILE", "AWS_BEARER_TOKEN_BEDROCK")
 DEFAULT_R2SP = None
-TERMINATE_GRACE_SECONDS = 30.0
 TOKEN_EXPIRY_MARGIN = timedelta(seconds=60)
 MAX_TOKEN_FILE_BYTES = 1024 * 1024
 MAX_CREDENTIAL_LOG_BYTES = 256 * 1024
@@ -104,18 +106,6 @@ def discover_accounts(token_dir: Path) -> list[str]:
     )
 
 
-def _parse_expiry(value: object) -> datetime:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("expires_at must be an ISO-8601 string")
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(text)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
 def _validate_token_generation(
     path: Path, *, now: datetime
 ) -> tuple[dict[str, str] | None, TokenValidationError | None, tuple[int, int]]:
@@ -166,7 +156,7 @@ def _validate_token_generation(
     expires_at = None
     if error is None:
         try:
-            expires_at = _parse_expiry(value["expires_at"])
+            expires_at = parse_expires_at(value["expires_at"])
         except (TypeError, ValueError):
             error = TokenValidationError(
                 "credential_unavailable", path, "token file has an invalid expires_at"
@@ -794,6 +784,21 @@ class Launcher:
             runtime=self.runtime,
             bases_from=getattr(self.args, "bases_from", None),
         )
+        if (
+            self.args.experiment == "skillsbench"
+            and self.runtime == "docker"
+            and not getattr(self.args, "no_admission_cache", True)
+        ):
+            from tau_skill_evolution.engineering import admission_cache_validated
+            from tau_skill_evolution.spec import load_spec
+
+            if admission_cache_validated(load_spec(self.args.config).root):
+                command += [
+                    "--admission-cache-dir",
+                    str(self.args.run_dir / "private/admission-cache"),
+                    "--admission-launch-id",
+                    self.invocation_id.removeprefix("launch-"),
+                ]
         env = build_env(dict(os.environ), token_path(self.args.token_dir, account))
         log_file = log_path(self.args.run_dir, task, arm)
         log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -897,9 +902,28 @@ class Launcher:
                     raise RuntimeError(
                         f"child process group did not terminate: {process.pid}"
                     ) from exc
-        self.reap()
-        if self.processes:
-            raise RuntimeError("launcher could not reap every child process")
+        try:
+            self.reap()
+            if self.processes:
+                raise RuntimeError("launcher could not reap every child process")
+        finally:
+            self.cleanup_resources()
+
+    def cleanup_resources(self) -> dict[str, int]:
+        from tau_skill_evolution.container import BoundedProcessTransport
+        from tau_skill_evolution.resource_ledger import reap
+        from tau_skill_evolution.skillsbench_runtime import _host_environment
+
+        cleanup = reap(
+            self.args.run_dir, BoundedProcessTransport(kill_process_group=True), _host_environment()
+        )
+        self._launch_record()["resource_cleanup"] = cleanup
+        self.write_status()
+        if cleanup["failed"]:
+            print(
+                f"owned Docker cleanup incomplete: {cleanup['failed']} resource records", flush=True
+            )
+        return cleanup
 
     def run(self) -> int:
         pending = list(self.cells)
@@ -929,8 +953,9 @@ class Launcher:
             self._finish_launch("STOPPED", code)
             return code
         self.reap()
+        cleanup = self.cleanup_resources()
         failed = any(self.status_cells[key].get("exit_code") != 0 for key in self.selected_keys)
-        code = 1 if failed else 0
+        code = 1 if failed or cleanup["failed"] else 0
         self._launch_record().update(status="REPORTING", cell_exit_code=code)
         self.write_status()
         return code
@@ -972,6 +997,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--token-dir", type=Path, required=True)
     parser.add_argument("--accounts", help="comma-separated; default: all <ID>.json in token-dir")
     parser.add_argument("--max-concurrent", type=int)
+    parser.add_argument(
+        "--no-admission-cache",
+        action="store_true",
+        help="repeat full admission probes even after local Docker acceptance",
+    )
     parser.add_argument("--stagger-seconds", type=float, default=1.0)
     parser.add_argument("--task", action="append")
     parser.add_argument("--arm", action="append")

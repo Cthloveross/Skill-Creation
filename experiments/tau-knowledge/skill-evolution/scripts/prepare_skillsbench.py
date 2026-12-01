@@ -90,7 +90,7 @@ def main() -> None:
         action="store_true",
         help="Prepare or report every task; --docker or --workspace.",
     )
-    parser.add_argument("--task", default="3d-scan-calc")
+    parser.add_argument("--task", action="append", help="Task to prepare; repeat for a subset.")
     parser.add_argument(
         "--jobs",
         type=int,
@@ -111,15 +111,21 @@ def main() -> None:
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    if args.jobs != 1 and not (args.docker and args.all_tasks):
-        parser.error("parallel --jobs requires --docker --all-tasks")
+    if args.all_tasks and args.task:
+        parser.error("--all-tasks and --task cannot be combined")
+    if args.task and len(args.task) != len(set(args.task)):
+        parser.error("--task entries must be unique")
+    if args.jobs != 1 and not (args.docker and (args.all_tasks or len(args.task or []) > 1)):
+        parser.error("parallel --jobs requires --docker and multiple tasks")
     if args.all_tasks and not (args.docker or args.workspace):
         parser.error("--all-tasks requires --docker or --workspace")
     if args.runtime_lock is not None:
         if not args.docker:
             parser.error("--runtime-lock requires --docker")
-        if args.all_tasks and "{task_id}" not in str(args.runtime_lock):
-            parser.error("--all-tasks requires a {task_id} runtime lock template")
+        if (args.all_tasks or len(args.task or []) > 1) and "{task_id}" not in str(
+            args.runtime_lock
+        ):
+            parser.error("multiple tasks require a {task_id} runtime lock template")
     _ensure_dense_runtime(args, parser)
     if args.source:
         print(json.dumps(prepare_skillsbench(ROOT)), flush=True)
@@ -172,7 +178,7 @@ def main() -> None:
 
             tasks = SkillsBenchSource(ROOT).manifest["tasks"]
         else:
-            tasks = [args.task]
+            tasks = args.task or ["3d-scan-calc"]
         settings = {"runtime_lock_path": args.runtime_lock} if args.runtime_lock else {}
         failed = False
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:

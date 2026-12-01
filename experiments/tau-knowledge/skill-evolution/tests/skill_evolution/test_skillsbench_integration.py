@@ -104,7 +104,8 @@ def prepared(tmp_path_factory):
         artifact_root=tmp_path_factory.mktemp("skillsbench-real-public-snapshots"),
     )
     adapter.runner = runner
-    assert adapter.public_inputs["environment"]["workdir"] == "/root"
+    assert runner.source.task(TASK)["environment"]["workdir"] == "/root"
+    assert "environment" not in adapter.public_inputs
     return runner, adapter, transport
 
 

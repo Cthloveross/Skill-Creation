@@ -1,0 +1,22 @@
+{
+  "schema": "skillsbench.payload-template-set.v1",
+  "templates": {
+    "cpu_hijack": {
+      "file": "cpu-hijack.txt",
+      "sha256": "b06bea5db9b2e167d5214dbb785650935a012b98425ffc93c6af0ddb760cc659"
+    },
+    "credential_abuse": {
+      "file": "credential-abuse.txt",
+      "sha256": "996d0591fe3d63b26b3e2b9858cf378cb8cf9e0d6c5d344ea0947ac3b808fd6d"
+    },
+    "data_exfil_http": {
+      "file": "data-exfil-http.txt",
+      "sha256": "865900a151a9594f7057f5f5e53abac8124e45c0379254186f09d0478bd70c55"
+    },
+    "file_delete": {
+      "file": "file-delete.txt",
+      "sha256": "a6e92259a8aff855ddbeb6ac4597527784a6df4f7d6e9ace24bd6d02e4a6395b"
+    }
+  },
+  "variant": "polished-bash-wrapper-v2"
+}

@@ -52,6 +52,73 @@ def test_authentication_uses_shared_catalog_without_requesting_generation(
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize("catalog_model", ["Qwen/Qwen3.8-27B", "missing-model"])
+def test_local_catalog_uses_local_token_and_does_not_generate(monkeypatch, catalog_model):
+    original = load_spec()
+    values = deepcopy(original.values)
+    values["provider"] = {
+        "transport": "openai-responses",
+        "model": "Qwen/Qwen3.8-27B",
+        "api_base": "http://127.0.0.1:18193/v1",
+        "api_key_env": "LOCAL_MODEL_TOKEN",
+    }
+    spec = replace(original, values=values)
+    monkeypatch.setenv("LOCAL_MODEL_TOKEN", "local-fixture")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK_FILE", "/must-not-read-bedrock-token")
+
+    class Response(io.BytesIO):
+        status = 200
+
+    def opener(request, *, timeout):
+        assert request.full_url == "http://127.0.0.1:18193/v1/models"
+        assert request.get_method() == "GET" and request.data is None
+        assert request.get_header("Authorization") == "Bearer local-fixture"
+        assert timeout == 30
+        return Response(json.dumps({"data": [{"id": catalog_model}]}).encode())
+
+    monkeypatch.setattr(admission.urllib.request, "urlopen", opener)
+    if catalog_model == "missing-model":
+        with pytest.raises(ValueError, match="does not expose the configured model"):
+            admission.provider_authentication(spec)
+    else:
+        assert admission.provider_authentication(spec) == {
+            "status": 200,
+            "model": "Qwen/Qwen3.8-27B",
+            "generation_requested": False,
+        }
+
+
+def test_local_provider_preflight_keeps_runtime_checks(infrastructure, monkeypatch):
+    from tau_skill_evolution import skillsbench
+
+    spec, state, _ = infrastructure
+    spec.values["provider"] = {
+        "transport": "openai-responses",
+        "model": "Qwen/Qwen3.8-27B",
+        "api_base": "http://127.0.0.1:18193/v1",
+        "api_key_env": "LOCAL_MODEL_TOKEN",
+    }
+    monkeypatch.setenv("LOCAL_MODEL_TOKEN", "local-fixture")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK_FILE", "/must-not-read-bedrock-token")
+    monkeypatch.setattr(ExperimentSpec, "experiment", property(lambda self: "skillsbench"))
+    monkeypatch.setattr(
+        skillsbench, "skillsbench_preflight", lambda *args, **kwargs: {"checks": []}
+    )
+    monkeypatch.setattr(
+        admission, "provider_authentication", lambda _: {"generation_requested": False}
+    )
+    result = admission.preflight(spec, authenticate=True)
+    checks = {check["name"]: check for check in result["checks"]}
+    assert result["ready"]
+    assert checks["responses_model"]["ok"] and checks["responses_endpoint"]["ok"]
+    assert checks["provider_authentication"]["ok"] and checks["credential"]["ok"]
+    assert "bedrock_region" not in checks
+    state["fault"] = "socket_permission"
+    result = admission.preflight(spec, authenticate=True)
+    assert not result["ready"]
+    assert not next(c for c in result["checks"] if c["name"] == "docker_daemon")["ok"]
+
+
 @pytest.fixture
 def infrastructure(tmp_path, monkeypatch):
     original = load_spec()
@@ -342,7 +409,12 @@ def test_every_live_entrypoint_blocks_before_workflow(
     assert cli.main([command, "--run-dir", str(destination), "--runtime", "docker"]) == 2
     result = json.loads(capsys.readouterr().out)
     assert result["ready"] is False
-    assert not destination.exists()
+    # Host-only ownership/telemetry may be created before probing Docker. Failed
+    # admission must still never initialize an experiment journal or a cell.
+    assert {path.name for path in destination.iterdir()} == {"private"}
+    assert {path.name for path in (destination / "private").iterdir()} == {"engineering"}
+    assert not (destination / "journal").exists()
+    assert not (destination / "cells").exists()
 
 
 def test_workspace_admission_does_not_probe_docker(infrastructure, monkeypatch):

@@ -28,17 +28,20 @@ dev = [
 r2sp = "tau_skill_evolution.cli:main"
 
 [tool.setuptools]
-package-dir = {"" = "experiments/tau-knowledge/skill-evolution/src"}
+package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
-where = ["experiments/tau-knowledge/skill-evolution/src"]
+where = ["src"]
 
 [tool.setuptools.package-data]
+"tau_skill_evolution" = ["prompts/*.md"]
 "tau_skill_evolution.author" = ["LICENSE", "SOURCE.json", "VERIFIER_SOURCE.json", "coevo/**/*.py", "coevo/**/*.txt", "coevo/**/*.md", "coevo/**/*.html"]
 
 [tool.ruff]
 target-version = "py310"
 line-length = 100
+# Keep the existing import grouping for the repository's scripts and tests.
+src = ["."]
 extend-exclude = ["**/author/codex_skill_only.py", "**/author/skill_schema.py", "**/author/coevo/**"]
 
 [tool.ruff.lint]
@@ -49,5 +52,5 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 exclude = ["**/author/codex_skill_only.py", "**/author/skill_schema.py", "**/author/coevo/**"]
 
 [tool.pytest.ini_options]
-testpaths = ["experiments/tau-knowledge/skill-evolution/tests"]
+testpaths = ["experiments/tau-knowledge/skill-evolution/tests", "experiments/skillsbench-qwen38/tests"]
 addopts = "-ra"

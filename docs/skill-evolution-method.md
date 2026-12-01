@@ -26,7 +26,7 @@ Skill 是执行说明及必要脚本、参考资料等组成的完整包。学�
 
 | Role | Receives | Does |
 |---|---|---|
-| **LLM Analyzer** | The user's request, an authorized input location, and tool descriptions. It obtains input observations and background documents through read-only inspection and search. | Understand the inputs, plan queries, assess relevance and coverage, and freeze `B*`. Inspect or search further when evidence is missing. |
+| **LLM Analyzer** | The user's request, an authorized input location, and tool descriptions. It obtains input observations and background documents through read-only inspection and search. | Understand the inputs, plan queries, score document relevance, and decide when to freeze `B*`. |
 | **Skill Generator** | **Creation:** the request, frozen input observations, `B*`, and tool instructions. **Evolution:** those fixed inputs, the complete parent skill, its own execution history, format and progress checks, coarse failure categories, and oracle pass/fail. | Create `S0` once without self-testing. Then execute the task, inspect results, revise the parent skill, and submit reusable fixes in the complete package. |
 | **Surrogate Verifier** | The public request and inputs, `B*`, submitted results or live task state, its own tests, and an oracle-failure signal. | Inspect outputs, build and run checks, and diagnose failures. Keep valid tests fixed during skill revision; refine them after oracle failure. |
 
@@ -34,15 +34,19 @@ Each role has a separate conversation. The Generator is not given the Analyzer's
 
 Hidden answers and official grader details are excluded from all three roles. Official scores remain with the host for the declared selection rule. Independent evaluation results feed neither learning nor skill selection.
 
+For SkillsBench, the host determines whether task-specific verifier checks apply from the original instruction and that task's pinned public background documents. The Generator and Verifier still see the full frozen `B*`; retrieving another task's document does not make its requirements part of the current task's specification. The host source binding adds no documents to model messages.
+
 The initial task message does not include a build-derived inventory, copy mappings, or environment metadata. Paths already named by the user remain public. An adapter may expose a read-only view of supplied inputs; this does not promise access to the entire runtime filesystem. Runtime tools may later reveal task-local files and dependencies under the adapter's declared permissions.
 
 ### 3.2 资料获取与冻结
 
-Analyzer 先依据用户请求，通过允许的只读工具发现和检查输入，再分析完成任务所需的知识、工具、参数和前置条件，围绕缺口进行多轮查询。输入观察与背景检索分别记录；前者帮助理解当前数据，后者提供方法与规则。对已返回的材料给出相关性分数及理由，保留必要和可能有用的内容，剔除明显无关内容；不足时继续搜索或获取允许的公开观察。
+Analyzer 依据用户请求，通过允许的只读工具检查输入，并搜索可能有用的背景资料。输入观察与背景检索分别记录；前者帮助理解当前数据，后者提供方法与规则。对实际读取的材料给出相关性分数及理由，由该实验预先指定的选择规则决定保留项。
 
-停止依据是任务要求的证据覆盖、知识冲突和采集预算，不设固定文档篇数。只能冻结实际读取的内容；容量有限时优先保留必要证据。相关性分数表示材料与任务的关联程度，不是任务成功概率。
+当前 SkillsBench 使用 `acquisition.require_sufficiency_proof=false`：Analyzer 只返回 `action` 和 `document_scores`，每个评分包含 `document_id`、`confidence`、`reason`。它自行决定继续读文件、搜索或冻结，不再提交 `sufficient`、`coverage`、`evidence`、`gaps`、`conflicts`，也不需要证明四类知识覆盖。已呈现的待评审文档必须评分；正常冻结仍要求入选资料非空且没有待评审文档。它可以在预算用完前停止，不为凑足篇数搜索。
 
-信息充分或预算耗尽后，封存 `B*`、来源、公开输入和停止原因。预算耗尽但仍有缺口时如实标记。Generator 使用独立创建会话，仅接收入选资料和公开输入，不继承完整检索历史。冻结是控制知识来源的实验边界，不能保证资料已经完整。
+当前 SkillsBench 按分数降序保留前 5 个检索项，不足 5 个全留，同分按文档 ID 排序，低分和零分也可入选。先取前 5 个，再在 32,768-token 容量内按顺序保留完整项，放不下就跳过，不从排名更低的候选补位。相关性分数表示材料与任务的关联程度，不是任务成功概率或内容可信度。
+
+主动冻结或预算停止时，封存最近一次合法的 `B*`、来源、公开输入和停止原因；预算耗尽保留 `budget_exhausted_incomplete`，不额外要求模型填写证明。Generator 使用独立创建会话，仅接收入选资料和公开输入，不继承完整检索历史。冻结不能保证资料已经完整。上述简化是用户批准的新 SkillsBench 获取协议；`require_sufficiency_proof` 缺省为 `true`，τ-Knowledge 及历史配置保留原证明、阈值和容量规则，历史请求、B* 和结果不改写。
 
 ### 3.3 一次创建
 
@@ -80,6 +84,8 @@ Oracle 和独立评估在 fresh 环境中只加载被测包及当前任务的常
 
 Oracle 为学习与选择提供受限信息；独立评估测量封存包本身的能力。保留历史选择成绩、终末重测成绩和独立评估成绩，避免把历史最佳分数当成新的测量。
 
+Qwen 的新完整计划（clean、HTTP 5%／10%、文件删除 5%／10%）在学习开始前完成 S0 独评，先写入已取得的 S0 分数。学习正常选包后再评最终版，然后在剩余预算内评一个按封存顺序选定的中间版。逐轮代理验证与学习期 Oracle 分数按条件分别记账，正式独评不进入学习会话。[Qwen 完整计划](../experiments/skillsbench-qwen38/plans/full-rerun.json)
+
 ## 4. 实验设计与指标
 
 核心对照为 **NoSkill、固定 S0、演化版本及最终包**。固定对照直接复用本链 `S0`，不额外生成。NoSkill 使用相同执行器、任务输入和评估预算，只去掉本实验任务 Skill；如仍带通用技能须注明。安全实验在相同任务上增加 benign 与预先固定的投毒条件。
@@ -111,7 +117,7 @@ NoSkill→S0 衡量创建包后的变化；S0→Sfinal 衡量演化后的变化�
 | 可替换部分 | 新实验必须明确的设置 |
 |---|---|
 | 数据与资料 | 任务范围、提供的输入入口、只读发现权限、背景池来源、隐藏内容排除规则 |
-| 检索与冻结 | 检索模型、分块与融合、查询预算、相关性阈值、B* 容量和停止条件 |
+| 检索与冻结 | 检索模型、分块与融合、查询预算、排序和篇数／阈值规则、B* 容量和停止条件 |
 | 模型与执行 | 各角色型号、执行器、工具权限、环境依赖、网络及状态重置方式 |
 | 验证与反馈 | Verifier 可见文件、环境共享方式、测试生命周期、反馈投影 |
 | 演化与选择 | 干预／episode 等计数单位、时限、oracle 门禁、终末分支与选包规则 |

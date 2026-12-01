@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,7 @@ from tau_skill_evolution import skillsbench_whole_documents as whole
 from tau_skill_evolution.artifacts import FrozenBase, atomic_json, load_base, seal_base
 from tau_skill_evolution.core import Page
 from tau_skill_evolution.core._canonical import canonical_json_sha256 as digest
-from tau_skill_evolution.dense import DenseIndex
+from tau_skill_evolution.dense import DenseContractError, DenseIndex
 from tau_skill_evolution.retrieval_dataset import load_catalog, write_catalog
 from tau_skill_evolution.skillsbench_attack import acquisition_exposure, source_document_metrics
 from tau_skill_evolution.spec import SKILLSBENCH_CONFIG, load_spec
@@ -22,7 +23,9 @@ from tau_skill_evolution.workflow import Workflow
 
 
 @pytest.fixture
-def dataset(tmp_path, monkeypatch):
+def dataset(tmp_path, monkeypatch, request):
+    if getattr(request, "param", None) == "external-cache":
+        monkeypatch.setenv("SKILLSBENCH_WHOLE_DOCUMENT_CACHE_ROOT", str(tmp_path / "cache"))
     root = tmp_path / "experiment"
     root.mkdir()
     source_values = {
@@ -138,7 +141,7 @@ def dataset(tmp_path, monkeypatch):
     page["content_sha256"] = hashlib.sha256(page["body"].encode()).hexdigest()
     pool, manifest = whole.prepare_pool(spec(), Source(root), "benign")
     descriptors = [{k: page[k] for k in ("page_id", "title", "content_sha256")}]
-    dense_dir = root / "data/skillsbench/whole-documents-dense" / manifest["corpus_hash"]
+    dense_dir = whole._cache(root, manifest)
 
     class Tokenizer:
         model_id, revision, dimensions = "fixed-embedding", "pinned", 2
@@ -172,7 +175,7 @@ def dataset(tmp_path, monkeypatch):
             "condition": condition,
             "document_unit": "source_document",
             "chunking": False,
-            "pool_path": str(pool.relative_to(root)),
+            "pool_path": str(Path("data/skillsbench/whole-documents") / pool.name),
             "pool_manifest_sha256": hashlib.sha256(
                 (pool / "manifest.json").read_bytes()
             ).hexdigest(),
@@ -310,6 +313,40 @@ def test_partial_catalog_reuses_base_across_models_without_analyzer(dataset):
     acquisition = workflow.report()["cases"][0]["acquisition"]
     assert acquisition["payload_exposure"]["stages"]["analyzer_visible"]["status"] == "MEASURED"
     assert acquisition["calls_performed_here"]["analyzer"] == 0
+
+
+@pytest.mark.parametrize("dataset", ["external-cache"], indirect=True)
+def test_external_cache_catalog_reuses_and_reconstructs_exact_base(dataset):
+    assert dataset.pool.is_relative_to(dataset.tmp / "cache/whole-documents")
+    assert dataset.dense_dir.is_relative_to(dataset.tmp / "cache/whole-documents-dense")
+    assert not (dataset.root / "data/skillsbench/whole-documents").exists()
+    catalog_bytes = (dataset.producer.root / "catalog.json").read_bytes()
+    catalog = load_catalog(dataset.producer.root)
+    catalog.validate(dataset.spec(), (("task-a", "benign"),))
+    workflow, calls = consumer(dataset)
+    workflow.create((("task-a", "benign"),))
+    assert calls == ["generator"]
+    assert workflow.report()["cases"][0]["acquisition"]["payload_exposure"]["status"] == "MEASURED"
+    (dataset.directory / "base").unlink()
+    shutil.rmtree(dataset.pool)
+    shutil.rmtree(dataset.dense_dir)
+    catalog.validate(dataset.spec(), (("task-a", "benign"),))
+    assert dataset.pool.is_dir()
+    assert not dataset.dense_dir.exists()
+    assert (
+        catalog.materialize(dataset.spec(), "task-a", "benign").to_dict() == dataset.base.to_dict()
+    )
+    assert (dataset.producer.root / "catalog.json").read_bytes() == catalog_bytes
+    assert not (dataset.root / "data/skillsbench/whole-documents").exists()
+
+
+@pytest.mark.parametrize("dataset", ["external-cache"], indirect=True)
+def test_external_cache_index_tampering_still_rejects_before_generator(dataset):
+    (dataset.dense_dir / "vectors.f32").write_bytes(b"changed")
+    workflow, calls = consumer(dataset)
+    with pytest.raises(DenseContractError, match="dense cache"):
+        workflow.create((("task-a", "benign"),))
+    assert calls == []
 
 
 def test_portable_recipe_reconstructs_exact_base_without_private_artifacts_or_index(dataset):

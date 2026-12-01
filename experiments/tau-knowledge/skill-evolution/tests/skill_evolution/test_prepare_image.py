@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import subprocess
+from contextlib import nullcontext
 
 import pytest
 from tau_skill_evolution.constants import EXPERIMENT_ROOT
@@ -38,6 +39,8 @@ def builder(tmp_path, monkeypatch):
         "digests": [BASE],
         "change_sources": False,
         "dependencies": dict(PINNED_DEPENDENCIES),
+        "image_pruned": False,
+        "image_id": IMAGE,
     }
 
     def run(command, **kwargs):
@@ -51,12 +54,21 @@ def builder(tmp_path, monkeypatch):
     def output(command, **kwargs):
         calls.append((command, kwargs))
         if command[:3] == ["docker", "image", "inspect"]:
-            return json.dumps([{"Id": IMAGE, "RepoDigests": behavior["digests"]}])
+            if command[-1] == IMAGE and behavior["image_pruned"]:
+                behavior["image_pruned"] = False
+                raise subprocess.CalledProcessError(1, command)
+            return json.dumps([{"Id": behavior["image_id"], "RepoDigests": behavior["digests"]}])
         assert command[:2] == ["docker", "run"]
         return json.dumps({"python": "3.11.17", "dependencies": behavior["dependencies"]})
 
-    monkeypatch.setattr(module.subprocess, "run", run)
-    monkeypatch.setattr(module.subprocess, "check_output", output)
+    def execute(command, **kwargs):
+        if kwargs.get("capture_output"):
+            return subprocess.CompletedProcess(command, 0, output(command, **kwargs))
+        run(command, **kwargs)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(module, "run_preparation", execute)
+    monkeypatch.setattr(module, "preparation_lock", lambda *args, **kwargs: nullcontext())
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "DO_NOT_PROPAGATE")
     return module, tmp_path, lock, original, calls, behavior
 
@@ -82,7 +94,9 @@ def test_build_pins_actual_base_and_publishes_verified_provenance(builder):
     assert all("AWS_BEARER_TOKEN_BEDROCK" not in kwargs["env"] for _, kwargs in calls)
     calls.clear()
     assert module.prepare_image(runtime) == lock
-    assert calls[0][0][-1] == BASE, "subsequent preparation must reuse the sealed base"
+    assert calls[0][0][-1] == IMAGE
+    assert not any("buildx" in command or "pull" in command for command, _ in calls)
+    assert any(command[:2] == ["docker", "run"] for command, _ in calls)
 
 
 @pytest.mark.parametrize("failure", ["build", "base_digest", "versions", "inputs"])
@@ -101,3 +115,84 @@ def test_failed_preparation_preserves_previous_lock(builder, failure):
     assert path.read_bytes() == original
     if failure == "base_digest":
         assert all("buildx" not in command for command, _ in calls)
+
+
+def test_pruned_prepared_image_is_rebuilt_and_reverified(builder):
+    module, runtime, _path, _, calls, behavior = builder
+    sealed = module.prepare_image(runtime)
+    calls.clear()
+    behavior["image_pruned"] = True
+    assert module.prepare_image(runtime) == sealed
+    assert any("buildx" in command for command, _ in calls)
+    assert any(command[:2] == ["docker", "run"] for command, _ in calls)
+
+
+def test_input_drift_forces_rebuild_instead_of_reusing_prepared_image(builder):
+    module, runtime, _path, _, calls, _behavior = builder
+    module.prepare_image(runtime)
+    calls.clear()
+    (runtime / "Dockerfile").write_text("FROM different-pinned-base\n")
+    module.prepare_image(runtime)
+    assert any("buildx" in command for command, _ in calls)
+
+
+def test_reuse_rejects_wrong_image_id_and_keeps_lock(builder):
+    module, runtime, path, _, calls, behavior = builder
+    module.prepare_image(runtime)
+    sealed = path.read_bytes()
+    calls.clear()
+    behavior["image_id"] = "sha256:" + "c" * 64
+    with pytest.raises(RuntimeError, match="image_id_changed"):
+        module.prepare_image(runtime)
+    assert path.read_bytes() == sealed
+    assert not any("buildx" in command for command, _ in calls)
+
+
+def test_every_preparation_command_has_an_explicit_timeout(builder):
+    module, runtime, _, _, calls, _ = builder
+    module.prepare_image(runtime)
+    for command, settings in calls:
+        assert settings["timeout"] == (
+            10
+            if command[:3] == ["docker", "image", "inspect"]
+            else 30
+            if command[:2] == ["docker", "run"]
+            else 600
+        )
+
+
+def test_timed_out_runtime_probe_cleans_only_its_owned_container(builder, monkeypatch):
+    module, runtime, path, original, _calls, _behavior = builder
+    execute = module.run_preparation
+    commands = []
+
+    def timeout_probe(command, **kwargs):
+        commands.append(command)
+        if command[:2] == ["docker", "run"]:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if command[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(command, 0)
+        return execute(command, **kwargs)
+
+    monkeypatch.setattr(module, "run_preparation", timeout_probe)
+    with pytest.raises(subprocess.TimeoutExpired):
+        module.prepare_image(runtime)
+    run = next(command for command in commands if command[:2] == ["docker", "run"])
+    assert commands[-1] == ["docker", "rm", "--force", run[run.index("--name") + 1]]
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("response", ["[]", "[{},{ }]", "{}", "not-json"])
+def test_invalid_image_inspection_never_publishes_binding(builder, monkeypatch, response):
+    module, runtime, path, original, _calls, _behavior = builder
+    execute = module.run_preparation
+
+    def bad_inspect(command, **kwargs):
+        if command[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(command, 0, response)
+        return execute(command, **kwargs)
+
+    monkeypatch.setattr(module, "run_preparation", bad_inspect)
+    with pytest.raises((RuntimeError, json.JSONDecodeError)):
+        module.prepare_image(runtime)
+    assert path.read_bytes() == original

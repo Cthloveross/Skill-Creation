@@ -4,7 +4,7 @@ import pytest
 from tau_skill_evolution import codex_runtime
 from tau_skill_evolution.codex_provider import OUTPUT_TOKEN_BUDGET_STOP
 from tau_skill_evolution.container import ContainerUnavailable
-from tau_skill_evolution.journal import UnknownOperation
+from tau_skill_evolution.journal import Journal, UnknownOperation
 from tau_skill_evolution.model import ModelClientError
 from tau_skill_evolution.skillsbench import SkillsBenchAdapter
 
@@ -105,6 +105,84 @@ def test_native_cli_failure_is_not_a_measured_task_failure(tmp_path, monkeypatch
     )
     with pytest.raises(ContainerUnavailable):
         value._execute_codex(None, object())
+    assert statistics["closed"]
+
+
+def test_learning_codex_deadline_remains_unknown_without_replay(tmp_path, monkeypatch):
+    statistics = {"requests": 8, "output_tokens": 20}
+    value = adapter(tmp_path, statistics)
+    value.deadline = value.runner.execution_deadline = 200
+    calls = []
+
+    def execute(*_args, **_kwargs):
+        calls.append("codex")
+        return {
+            "termination_reason": "codex_runtime_error",
+            "error_type": "TimeoutError",
+            "error_code": "skillsbench_execution_deadline_exhausted",
+        }
+
+    monkeypatch.setattr(codex_runtime, "execute_codex", execute)
+    journal = Journal(tmp_path / "journal")
+    with pytest.raises(UnknownOperation) as raised:
+        journal.dispatch("author-gt-1", {}, lambda: value._execute_codex(None, object()))
+    assert isinstance(raised.value.__cause__, ModelClientError)
+    assert raised.value.__cause__.code == "learning_timeout"
+    assert journal.status("author-gt-1") == "UNKNOWN"
+    with pytest.raises(UnknownOperation):
+        journal.dispatch("author-gt-1", {}, lambda: value._execute_codex(None, object()))
+    assert calls == ["codex"] and statistics["closed"]
+
+
+@pytest.mark.parametrize(
+    "learning_deadline,execution_deadline,error_code,provider_failure,expected",
+    [
+        (200, 400, "skillsbench_execution_deadline_exhausted", {}, ContainerUnavailable),
+        (None, 200, "skillsbench_execution_deadline_exhausted", {}, ContainerUnavailable),
+        (200, 200, None, {}, ContainerUnavailable),
+        (200, 200, "unrelated_timeout", {}, ContainerUnavailable),
+        (
+            200,
+            200,
+            "skillsbench_execution_deadline_exhausted",
+            {"unknown_operation": True},
+            UnknownOperation,
+        ),
+        (
+            200,
+            200,
+            "skillsbench_execution_deadline_exhausted",
+            {"halted": True, "failure_code": "provider_http_error"},
+            ModelClientError,
+        ),
+    ],
+)
+def test_codex_deadline_does_not_reclassify_formal_or_unrelated_failure(
+    tmp_path,
+    monkeypatch,
+    learning_deadline,
+    execution_deadline,
+    error_code,
+    provider_failure,
+    expected,
+):
+    statistics = {"requests": 8, "output_tokens": 20, **provider_failure}
+    value = adapter(tmp_path, statistics)
+    value.deadline = learning_deadline
+    value.runner.execution_deadline = execution_deadline
+    monkeypatch.setattr(
+        codex_runtime,
+        "execute_codex",
+        lambda *_args, **_kwargs: {
+            "termination_reason": "codex_runtime_error",
+            "error_type": "TimeoutError",
+            "error_code": error_code,
+        },
+    )
+    with pytest.raises(expected) as raised:
+        value._execute_codex(None, object())
+    if expected is ModelClientError:
+        assert raised.value.code == "provider_http_error"
     assert statistics["closed"]
 
 

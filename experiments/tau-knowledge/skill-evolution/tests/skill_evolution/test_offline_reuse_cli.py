@@ -284,7 +284,8 @@ def test_catalog_reuse_retains_source_runtime_and_model_admission(offline_cli, c
     assert fixture.invoke("create") == 2
     result = json.loads(capsys.readouterr().out)
     assert result["ready"] is False
-    assert not fixture.run_dir.exists()
+    assert not (fixture.run_dir / "journal").exists()
+    assert not (fixture.run_dir / "cells").exists()
     assert "generate" not in fixture.state.calls
 
 
@@ -336,4 +337,83 @@ def test_cli_without_catalog_still_requires_retrieval_preflight(offline_cli, mon
     assert result["ready"] is False
     assert {"chunk-pool", "matrix-indexes", "embedding-service"} <= set(fixture.state.calls)
     assert "generate" not in fixture.state.calls
-    assert not fixture.run_dir.exists()
+    assert not (fixture.run_dir / "journal").exists()
+    assert not (fixture.run_dir / "cells").exists()
+
+
+@pytest.mark.parametrize("mode", ["no_skill", "imported"])
+def test_control_evaluation_cli_uses_real_offline_preflight_and_workflow_counter(
+    offline_cli, monkeypatch, capsys, mode
+):
+    fixture = offline_cli
+
+    def evaluated(self, cells, *args):
+        assert cells == (("task-a", "benign"),)
+        assert self.counter("independent evaluation context") > 0
+        fixture.state.calls.append("control-evaluation")
+
+    monkeypatch.setattr(workflow_module.Workflow, "evaluate_no_skill", evaluated)
+    monkeypatch.setattr(workflow_module.Workflow, "evaluate_imported", evaluated)
+    option = ["--no-skill"] if mode == "no_skill" else ["--bundles-from", str(fixture.dataset.tmp)]
+    assert (
+        cli.main(
+            [
+                "evaluate",
+                "--experiment",
+                "skillsbench",
+                "--runtime",
+                "docker",
+                "--run-dir",
+                str(fixture.run_dir),
+                "--task",
+                "task-a",
+                "--arm",
+                "benign",
+                "--no-interim-report",
+                *option,
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["stage"] == "evaluate"
+    assert {"authentication", "source", "runtime:task-a", "control-evaluation"} <= set(
+        fixture.state.calls
+    )
+    assert fixture.state.tokenizer_loads and fixture.state.tokens
+    assert "generate" not in fixture.state.calls
+
+
+@pytest.mark.parametrize("mode", ["no_skill", "imported"])
+def test_control_evaluation_fails_explicitly_without_pinned_local_tokenizer(
+    offline_cli, monkeypatch, capsys, mode
+):
+    fixture = offline_cli
+
+    def missing(_):
+        raise FileNotFoundError("pinned tokenizer is absent")
+
+    monkeypatch.setattr(attack, "_load_tokenizer", missing)
+    option = ["--no-skill"] if mode == "no_skill" else ["--bundles-from", str(fixture.dataset.tmp)]
+    assert (
+        cli.main(
+            [
+                "evaluate",
+                "--experiment",
+                "skillsbench",
+                "--runtime",
+                "docker",
+                "--run-dir",
+                str(fixture.run_dir),
+                "--task",
+                "task-a",
+                *option,
+            ]
+        )
+        == 2
+    )
+    result = json.loads(capsys.readouterr().out)
+    failed = next(check for check in result["checks"] if check["name"] == "local_context_tokenizer")
+    assert failed["ok"] is False
+    assert "offline_context_tokenizer_unavailable" in failed["detail"]
+    assert not (fixture.run_dir / "journal").exists()
+    assert not (fixture.run_dir / "cells").exists()

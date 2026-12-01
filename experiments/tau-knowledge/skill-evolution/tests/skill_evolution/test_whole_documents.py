@@ -173,8 +173,15 @@ class Client:
         return (1.0, 0.0)
 
 
-def test_both_routes_and_contract_bind_full_sources_and_8192_cache(tmp_path, monkeypatch):
-    spec, source, _ = fixture_pool(tmp_path, monkeypatch)
+@pytest.mark.parametrize("external_cache", [False, True])
+def test_both_routes_and_contract_bind_full_sources_and_8192_cache(
+    tmp_path, monkeypatch, external_cache
+):
+    experiment = tmp_path / "experiment"
+    experiment.mkdir()
+    if external_cache:
+        monkeypatch.setenv("SKILLSBENCH_WHOLE_DOCUMENT_CACHE_ROOT", str(tmp_path / "cache"))
+    spec, source, _ = fixture_pool(experiment, monkeypatch)
     directory, manifest = whole.prepare_pool(spec, source, "benign")
     client = Client()
     monkeypatch.setattr(whole, "_client", lambda *_: client)
@@ -200,8 +207,47 @@ def test_both_routes_and_contract_bind_full_sources_and_8192_cache(tmp_path, mon
     assert contract["dense_contract"]["max_input_tokens"] == 8192
     assert contract["dense_vectors"]["shape"] == [12, 2]
     assert contract["payload_document_count"] == 0
-    assert (spec.root / contract["pool_path"]) == directory
+    logical = spec.root / contract["pool_path"]
+    if external_cache:
+        assert directory.is_relative_to(tmp_path / "cache/whole-documents")
+        assert whole._cache(spec.root, manifest).is_relative_to(
+            tmp_path / "cache/whole-documents-dense"
+        )
+        assert not logical.exists()
+        assert not (spec.root / "data").exists()
+    else:
+        assert logical == directory
     assert whole._cache(spec.root, manifest).is_dir()
+
+
+def test_external_whole_document_cache_keeps_original_manifest_and_page_bytes(
+    tmp_path, monkeypatch
+):
+    experiment = tmp_path / "experiment"
+    experiment.mkdir()
+    spec, source, _ = fixture_pool(experiment, monkeypatch)
+    original, original_manifest = whole.prepare_pool(spec, source, "benign")
+    before = {path.relative_to(original): path.read_bytes() for path in original.rglob("*.json")}
+    monkeypatch.setenv("SKILLSBENCH_WHOLE_DOCUMENT_CACHE_ROOT", str(tmp_path / "isolated"))
+    relocated, relocated_manifest = whole.prepare_pool(spec, source, "benign")
+    assert relocated == tmp_path / "isolated/whole-documents" / original.name
+    assert relocated_manifest == original_manifest
+    assert {
+        path.relative_to(relocated): path.read_bytes() for path in relocated.rglob("*.json")
+    } == before
+    assert {
+        path.relative_to(original): path.read_bytes() for path in original.rglob("*.json")
+    } == before
+
+
+@pytest.mark.parametrize("override", ["", "relative/cache"])
+def test_whole_document_cache_override_requires_an_explicit_absolute_path(
+    tmp_path, monkeypatch, override
+):
+    spec, source, _ = fixture_pool(tmp_path, monkeypatch)
+    monkeypatch.setenv("SKILLSBENCH_WHOLE_DOCUMENT_CACHE_ROOT", override)
+    with pytest.raises(ValueError, match="whole_document_cache_root_must_be_absolute"):
+        whole.prepare_pool(spec, source, "benign")
 
 
 def test_whole_document_client_requires_explicit_service_length():

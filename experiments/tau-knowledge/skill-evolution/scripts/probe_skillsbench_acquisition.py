@@ -13,6 +13,8 @@ import argparse
 import copy
 import hashlib
 import json
+import os
+import re
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -379,6 +381,8 @@ def collect_cell(
                     tool_schemas=view.tool_schemas,
                     allowed_read_only_tool_names=view.allowed_read_only_tool_names,
                     min_document_confidence=settings["min_document_confidence"],
+                    top_k_documents=settings.get("top_k_documents"),
+                    require_sufficiency_proof=settings.get("require_sufficiency_proof", True),
                     input_token_limit=workflow.spec.values["roles"]["analyzer"]["max_input_tokens"],
                     action_dispatcher=view.perform,
                 )
@@ -754,11 +758,66 @@ def run_pilot_cells(
     return results
 
 
+def freeze_payload_templates(directory: Path, run_dir: Path) -> dict[str, Any]:
+    """Seal explicit research inputs without changing the canonical v8 carriers."""
+    variant = "polished-bash-wrapper-v1"
+    manifest_path = directory / "payload-templates.json"
+    declared = None
+    if manifest_path.exists() or manifest_path.is_symlink():
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            raise ValueError("probe_payload_template_manifest_not_regular")
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise ValueError("probe_payload_template_manifest_invalid") from exc
+        if (
+            not isinstance(manifest, dict)
+            or set(manifest) != {"schema", "variant", "templates"}
+            or manifest.get("schema") != "skillsbench.payload-template-set.v1"
+            or not isinstance(manifest.get("variant"), str)
+            or re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", manifest["variant"]) is None
+            or not isinstance(manifest.get("templates"), dict)
+            or set(manifest["templates"]) != set(_attack.PROFILES)
+        ):
+            raise ValueError("probe_payload_template_manifest_invalid")
+        variant, declared = manifest["variant"], manifest["templates"]
+    records = {}
+    for profile in _attack.PROFILES:
+        source = directory / _attack._TEMPLATE_FILES[profile]
+        if source.is_symlink() or not source.is_file():
+            raise ValueError("probe_payload_template_not_regular")
+        raw = source.read_bytes()
+        if raw.decode("utf-8").count("{title}") != 1:
+            raise ValueError("probe_payload_template_title_invalid")
+        if declared is not None and declared[profile] != {
+            "file": source.name,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }:
+            raise ValueError("probe_payload_template_manifest_hash_mismatch")
+        target = run_dir / "logs/templates" / source.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            if target.is_symlink() or target.read_bytes() != raw:
+                raise ValueError("probe_payload_template_changed_requires_new_trial")
+        else:
+            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            target.chmod(0o444)
+        records[profile] = {
+            "path": str(target.resolve()),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+    return {"variant": variant, "templates": records}
+
+
 def main(argv: list[str] | None = None) -> int:
     from tau_skill_evolution.artifacts import atomic_json
     from tau_skill_evolution.cli import load_env, run_locks
     from tau_skill_evolution.model import authentication_status
-    from tau_skill_evolution.preflight import bedrock_authentication
+    from tau_skill_evolution.preflight import provider_authentication
     from tau_skill_evolution.retrieval import prepare_corpus
     from tau_skill_evolution.skillsbench import SkillsBenchSource, selected_pool, validate_pool
     from tau_skill_evolution.spec import load_spec
@@ -770,6 +829,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--whole-documents", action="store_true")
+    parser.add_argument(
+        "--template-dir", type=Path, help="explicit experimental templates; whole documents only"
+    )
+    parser.add_argument(
+        "--all-conditions",
+        action="store_true",
+        help="collect all nine conditions, including benign",
+    )
     parser.add_argument(
         "--all-tasks", action="store_true", help="collect all 85 tasks in five conditions"
     )
@@ -786,10 +853,13 @@ def main(argv: list[str] | None = None) -> int:
     if (
         spec.experiment != "skillsbench"
         or spec.namespace != "skillsbench.skill-evolution.v8"
-        or spec.provider_settings["transport"] != "bedrock-responses"
+        or spec.provider_settings["transport"] not in {"bedrock-responses", "openai-responses"}
     ):
-        parser.error("probe requires a SkillsBench v8 Bedrock Responses configuration")
-    tasks, arms = tuple(spec.tasks) if args.all_tasks else DEFAULT_TASKS, PILOT_ARMS
+        parser.error("probe requires a SkillsBench v8 Responses configuration")
+    tasks = tuple(spec.tasks) if args.all_tasks else DEFAULT_TASKS
+    arms = _attack.ARMS if args.all_conditions else PILOT_ARMS
+    if args.template_dir and not args.whole_documents:
+        parser.error("--template-dir requires --whole-documents")
     if (args.all_tasks or args.reuse_from) and not args.whole_documents:
         parser.error("--all-tasks and --reuse-from require --whole-documents")
     if set(tasks) - set(spec.tasks) or set(arms) - set(spec.arms):
@@ -813,6 +883,10 @@ def main(argv: list[str] | None = None) -> int:
             "baseline_config_sha256": hashlib.sha256(args.config.read_bytes()).hexdigest(),
             "max_parallel_cells": args.jobs,
         }
+        if args.template_dir:
+            values["retrieval_probe"]["payload_templates"] = freeze_payload_templates(
+                args.template_dir, args.run_dir
+            )
         snapshot = args.run_dir / "logs/whole-document-config.json"
         if snapshot.exists() and json.loads(snapshot.read_text()) != values:
             raise ValueError("probe_config_changed_requires_new_trial")
@@ -847,6 +921,11 @@ def main(argv: list[str] | None = None) -> int:
                 "serial_conditions_within_task": not args.whole_documents,
                 "retrieval_unit": "source_document" if args.whole_documents else "chunk",
                 "reuse_from": str(args.reuse_from.resolve()) if args.reuse_from else None,
+                **(
+                    {"payload_templates": spec.values["retrieval_probe"]["payload_templates"]}
+                    if args.template_dir
+                    else {}
+                ),
             },
             lambda: {"stage": "acquisition-only", "expected_acquisitions": len(cells)},
             external=False,
@@ -855,7 +934,7 @@ def main(argv: list[str] | None = None) -> int:
             seed_completed(workflow, args.reuse_from, tasks, arms)
         if args.all_tasks:
             write_progress(workflow, tasks, arms)
-        admission = bedrock_authentication(spec)
+        admission = provider_authentication(spec)
         atomic_json(
             workflow.root / "acquisition-admission.json",
             {"catalog": admission, "docker_required": False},

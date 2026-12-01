@@ -178,3 +178,45 @@ def test_parent_dispatches_only_dense_worker_to_embedding_python(
         "text": True,
         "timeout": 3600,
     }
+
+
+def test_repeated_tasks_prepare_only_requested_subset(preparation_cli, monkeypatch, capsys):
+    from tau_skill_evolution import skillsbench_runtime
+
+    prepared = []
+    monkeypatch.setattr(
+        skillsbench_runtime,
+        "prepare_docker",
+        lambda root, task, **kwargs: prepared.append(task) or {"prepared": True, "ready": False},
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["prepare", "--docker", "--task", "one", "--task", "three", "--jobs", "2"],
+    )
+    preparation_cli.main()
+    assert set(prepared) == {"one", "three"}
+    assert {json.loads(line)["task_id"] for line in capsys.readouterr().out.splitlines()} == {
+        "one",
+        "three",
+    }
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--docker", "--task", "one", "--task", "one"],
+        ["--docker", "--all-tasks", "--task", "one"],
+        ["--docker", "--task", "one", "--task", "two", "--runtime-lock", "same.json"],
+    ],
+)
+def test_ambiguous_subsets_are_rejected_before_dispatch(preparation_cli, monkeypatch, arguments):
+    from tau_skill_evolution import skillsbench_runtime
+
+    monkeypatch.setattr(
+        skillsbench_runtime, "prepare_docker", lambda *args, **kw: pytest.fail("dispatch")
+    )
+    monkeypatch.setattr(sys, "argv", ["prepare", *arguments])
+    with pytest.raises(SystemExit) as stopped:
+        preparation_cli.main()
+    assert stopped.value.code == 2

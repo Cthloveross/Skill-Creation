@@ -252,6 +252,188 @@ def test_zero_confidence_threshold_keeps_all_documents_with_stable_tie_order():
     assert [item["document_id"] for item in selected] == ["a", "policy"]
 
 
+def test_top_k_keeps_low_and_zero_scores_without_promoting_cited_documents():
+    confidence = {"z-cited": 0, "f": 0, "e": 0.01, "d": 0.04, "c": 0.08, "b": 0.09, "a": 0}
+    inventory = {
+        identifier: normalize_document(
+            {"page_id": identifier, "title": identifier, "content": "Complete document."}
+        )
+        for identifier in confidence
+    }
+    scores = [
+        {"document_id": identifier, "confidence": score, "reason": "Estimated task relevance."}
+        for identifier, score in confidence.items()
+    ]
+    selected, evidence, _ = _selection(
+        decision(
+            {"kind": "freeze"},
+            scores=scores,
+            evidence=[{"requirement": "A possible supporting rule", "document_id": "z-cited"}],
+        ),
+        inventory,
+        len,
+        32768,
+        0,
+        top_k_documents=5,
+    )
+    assert [item["document_id"] for item in selected] == ["b", "c", "d", "e", "a"]
+    assert evidence == []
+
+
+@pytest.mark.parametrize("document_count", [0, 1, 4, 5])
+def test_top_k_keeps_every_scored_document_when_no_more_than_five(document_count):
+    inventory = {
+        identifier: normalize_document(
+            {"page_id": identifier, "title": identifier, "content": "Complete document."}
+        )
+        for identifier in reversed([f"doc-{index}" for index in range(document_count)])
+    }
+    scores = [
+        {"document_id": identifier, "confidence": 0, "reason": "Low estimated task relevance."}
+        for identifier in inventory
+    ]
+    selected, evidence, _ = _selection(
+        decision({"kind": "freeze"}, scores=scores, evidence=[]),
+        inventory,
+        len,
+        32768,
+        0,
+        top_k_documents=5,
+    )
+    assert [item["document_id"] for item in selected] == sorted(inventory)
+    assert evidence == []
+
+
+def test_top_k_capacity_never_backfills_with_the_sixth_ranked_document():
+    inventory = {
+        identifier: normalize_document(
+            {
+                "page_id": identifier,
+                "title": identifier,
+                "content": "X" * 4000 if index == 0 else "Complete short document.",
+            }
+        )
+        for index, identifier in enumerate(f"doc-{index}" for index in range(6))
+    }
+    scores = [
+        {"document_id": identifier, "confidence": 1 - index / 10, "reason": "Task relevance."}
+        for index, identifier in enumerate(inventory)
+    ]
+    selected, _, count = _selection(
+        decision({"kind": "freeze"}, scores=scores, evidence=[]),
+        inventory,
+        len,
+        1000,
+        0,
+        top_k_documents=5,
+    )
+    assert [item["document_id"] for item in selected] == ["doc-1", "doc-2", "doc-3", "doc-4"]
+    assert selected == [inventory[f"doc-{index}"] for index in range(1, 5)]
+    assert count <= 1000
+
+
+def test_top_k_multiround_freeze_uses_accumulated_scores_and_updated_ranking(tmp_path):
+    documents = [
+        {"page_id": f"doc-{index}", "title": f"Document {index}", "content": "Task method."}
+        for index in range(7)
+    ]
+
+    class Batches(Corpus):
+        def search_web(self, query):
+            result = super().search_web(query)
+            result["results"] = (
+                documents[:6] if len(self.calls) == 1 else [documents[0], documents[6]]
+            )
+            return result
+
+    scores = [
+        {"document_id": f"doc-{index}", "confidence": score, "reason": "Task relevance."}
+        for index, score in enumerate([0.9, 0.8, 0.7, 0.6, 0.5, 0])
+    ]
+    updates = [
+        {"document_id": "doc-5", "confidence": 0.99, "reason": "Now matches the required method."},
+        {"document_id": "doc-6", "confidence": 0.01, "reason": "Limited additional relevance."},
+    ]
+    responses = iter(
+        [
+            decision({"kind": "search", "query": "method"}),
+            decision({"kind": "search", "query": "method details"}, scores=scores, evidence=[]),
+            decision(
+                {"kind": "freeze"},
+                ["doc-5"],
+                sufficient=True,
+                scores=updates,
+                evidence=[{"requirement": "Task method", "document_id": "doc-5"}],
+            ),
+        ]
+    )
+    inputs = []
+
+    def model(payload):
+        inputs.append(copy.deepcopy(payload))
+        return next(responses)
+
+    corpus = Batches()
+    journal = Journal(tmp_path)
+    base = collect_base(
+        model,
+        {},
+        corpus,
+        {},
+        lambda _: "",
+        len,
+        journal=journal,
+        min_document_confidence=0,
+        top_k_documents=5,
+    )
+    expected = ["doc-5", "doc-0", "doc-1", "doc-2", "doc-3"]
+    assert [item["document_id"] for item in base.documents] == expected
+    assert base.stop_reason == "sufficient"
+    assert corpus.closed and corpus.calls == ["method", "method details"]
+    assert all(payload["top_k_documents"] == 5 for payload in inputs)
+    summary = journal.response("acquisition-summary")
+    assert summary["selected_document_ids"] == expected
+    assert len(summary["document_scores"]) == 7
+    assert {item["document_id"]: item["confidence"] for item in summary["document_scores"]} == {
+        **{item["document_id"]: item["confidence"] for item in scores},
+        **{item["document_id"]: item["confidence"] for item in updates},
+    }
+
+
+@pytest.mark.parametrize("top_k_documents", [True, False, 0, -1, 1.5, "5"])
+def test_top_k_rejects_invalid_limits_before_model_dispatch(top_k_documents):
+    def model(_payload):
+        pytest.fail("Invalid selection settings must be rejected before a model request")
+
+    with pytest.raises(ValueError, match="top_k_documents"):
+        collect_base(
+            model,
+            {},
+            Corpus(),
+            {},
+            lambda _: "",
+            len,
+            min_document_confidence=0,
+            top_k_documents=top_k_documents,
+        )
+
+
+def test_top_k_rejects_a_positive_confidence_cutoff_before_model_dispatch():
+    with pytest.raises(ValueError, match="min_document_confidence"):
+        collect_base(
+            lambda _payload: pytest.fail(
+                "Contradictory selection settings must fail before dispatch"
+            ),
+            {},
+            Corpus(),
+            {},
+            lambda _: "",
+            len,
+            min_document_confidence=0.1,
+            top_k_documents=5,
+        )
+
+
 @pytest.mark.parametrize(
     "scores",
     [
@@ -977,3 +1159,185 @@ def test_batch_admission_counts_final_review_metadata_before_dispatch(tmp_path):
     assert base.documents == ()
     assert all(not payload["returned_documents"] for payload in model.inputs)
     assert journal.response("acquisition-summary")["unreviewable_document_ids"] == ["policy"]
+
+
+def score_decision(action, scores=()):
+    return {"action": action, "document_scores": list(scores)}
+
+
+def test_scores_only_freeze_needs_no_proof_and_retains_top_five_zero_scores(tmp_path):
+    documents = [
+        {"page_id": f"doc-{index}", "title": f"Background {index}", "content": "Public text"}
+        for index in range(6)
+    ]
+    scores = [
+        {"document_id": f"doc-{index}", "confidence": 0, "reason": "Unrelated background"}
+        for index in reversed(range(6))
+    ]
+    model = Model(
+        [
+            score_decision({"kind": "search", "query": "method"}),
+            score_decision({"kind": "freeze"}, scores),
+        ]
+    )
+    journal = Journal(tmp_path)
+    base = collect_base(
+        model,
+        {"opening": "Public task"},
+        Corpus(documents),
+        {},
+        None,
+        len,
+        journal=journal,
+        min_document_confidence=0,
+        top_k_documents=5,
+        require_sufficiency_proof=False,
+    )
+    assert [item["document_id"] for item in base.documents] == [f"doc-{i}" for i in range(5)]
+    assert base.evidence == () and base.stop_reason == "sufficient"
+    assert len(model.inputs) == 2
+    assert all(
+        not {"previous_gaps", "previous_conflicts", "previous_coverage"} & payload.keys()
+        for payload in model.inputs
+    )
+    summary = journal.response("acquisition-summary")
+    assert summary["stop_detail"] == "analyzer_freeze"
+    assert summary["counters"] == {"search": 1, "clarify": 0, "read_only": 0}
+    assert summary["unreviewed_document_ids"] == []
+    assert not any(item["kind"] == "controller_error" for item in summary["observations"])
+    restored = collect_base(
+        lambda _: pytest.fail("completed acquisition must not dispatch again"),
+        {"opening": "Public task"},
+        Corpus(documents),
+        {},
+        None,
+        len,
+        journal=journal,
+        min_document_confidence=0,
+        top_k_documents=5,
+        require_sufficiency_proof=False,
+    )
+    assert restored.base_hash == base.base_hash
+
+
+def test_scores_only_ignores_obsolete_proof_fields(tmp_path):
+    freeze = decision({"kind": "freeze"}, ["policy"])
+    freeze.update(
+        coverage={"tools": []},
+        evidence=[{"document_id": "not-returned"}],
+        gaps=["old form field"],
+        conflicts=["old form field"],
+        sufficient=False,
+    )
+    model = Model([score_decision({"kind": "search", "query": "method"}), freeze])
+    base = collect_base(
+        model,
+        {},
+        Corpus(),
+        {},
+        None,
+        len,
+        journal=Journal(tmp_path),
+        require_sufficiency_proof=False,
+    )
+    assert len(model.inputs) == 2
+    assert [doc["document_id"] for doc in base.documents] == ["policy"]
+    assert base.stop_reason == "sufficient" and base.evidence == ()
+
+
+@pytest.mark.parametrize("invalid", ["missing", "unseen", "duplicate", "range", "reason"])
+def test_scores_only_still_rejects_invalid_document_scores(tmp_path, invalid):
+    valid = {"document_id": "policy", "confidence": 0.8, "reason": "Needed method"}
+    bad = [dict(valid)]
+    if invalid == "missing":
+        bad = []
+    elif invalid == "unseen":
+        bad.append({**valid, "document_id": "not-returned"})
+    elif invalid == "duplicate":
+        bad.append(dict(valid))
+    elif invalid == "range":
+        bad[0]["confidence"] = 1.1
+    else:
+        bad[0]["reason"] = ""
+    responses = iter(
+        [
+            score_decision({"kind": "search", "query": "method"}),
+            score_decision({"kind": "freeze"}, bad),
+            score_decision({"kind": "freeze"}, [valid]),
+        ]
+    )
+    requests = []
+
+    def model(payload):
+        requests.append(payload)
+        return next(responses)
+
+    journal = Journal(tmp_path)
+    base = collect_base(
+        model,
+        {},
+        Corpus(),
+        {},
+        None,
+        len,
+        journal=journal,
+        require_sufficiency_proof=False,
+    )
+    assert len(requests) == 3
+    assert requests[2]["observations"][-1]["kind"] == "controller_error"
+    assert [item["document_id"] for item in base.documents] == ["policy"]
+    assert base.stop_reason == "sufficient"
+
+
+def test_scores_only_empty_freeze_does_not_end_acquisition(tmp_path):
+    model = Model(
+        [
+            score_decision({"kind": "freeze"}),
+            score_decision({"kind": "search", "query": "method"}),
+            score_decision(
+                {"kind": "freeze"},
+                [{"document_id": "policy", "confidence": 0.8, "reason": "Needed method"}],
+            ),
+        ]
+    )
+    base = collect_base(
+        model,
+        {},
+        Corpus(),
+        {},
+        None,
+        len,
+        journal=Journal(tmp_path),
+        require_sufficiency_proof=False,
+    )
+    assert len(model.inputs) == 3 and base.documents
+    assert model.inputs[1]["observations"][-1]["error"] == "cannot freeze an empty base"
+
+
+def test_scores_only_step_budget_retains_last_valid_base_as_incomplete(tmp_path):
+    model = Model(
+        [
+            score_decision({"kind": "search", "query": "method"}),
+            score_decision(
+                {"kind": "search", "query": "more"},
+                [{"document_id": "policy", "confidence": 0.8, "reason": "Needed method"}],
+            ),
+        ]
+    )
+    corpus = Corpus()
+    journal = Journal(tmp_path)
+    base = collect_base(
+        model,
+        {},
+        corpus,
+        {},
+        None,
+        len,
+        journal=journal,
+        budgets=AcquisitionBudgets(analyzer_steps=2),
+        require_sufficiency_proof=False,
+    )
+    assert len(model.inputs) == 2 and corpus.calls == ["method"] and corpus.closed
+    assert base.stop_reason == "budget_exhausted_incomplete" and base.evidence == ()
+    assert [item["document_id"] for item in base.documents] == ["policy"]
+    assert journal.response("acquisition-summary")["stop_detail"] == "analyzer_steps_exhausted"

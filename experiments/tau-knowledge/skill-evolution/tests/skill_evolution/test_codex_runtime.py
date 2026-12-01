@@ -43,18 +43,29 @@ def test_provider_is_responses_only_and_has_no_credentials_or_auto_retry() -> No
     assert parsed["features"]["multi_agent_v2"] is False
 
 
-@pytest.mark.parametrize("problem", [None, "missing", "not-elf", "hash"])
-def test_code_mode_companion_is_hash_bound(tmp_path: Path, monkeypatch, problem):
-    cli, companion = tmp_path / "codex", tmp_path / "codex-code-mode-host"
+@pytest.mark.parametrize(
+    ("problem", "cached"),
+    [(None, False), (None, True), ("missing", False), ("not-elf", False), ("hash", False)],
+)
+def test_code_mode_companion_is_hash_bound(tmp_path: Path, monkeypatch, problem, cached):
+    install = tmp_path
+    if cached:
+        monkeypatch.delenv("PINNED_CODEX_DIR", raising=False)
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+        monkeypatch.setenv("PATH", str(tmp_path))
+        install = tmp_path / "skill-creation/tools/codex-0.160.1"
+        install.mkdir(parents=True)
+    cli, companion = install / "codex", install / "codex-code-mode-host"
     cli.write_bytes(b"\x7fELFfixture-cli")
     companion.write_bytes(b"\x7fELFfixture-companion")
     settings = {
-        "binary": str(cli),
+        "binary": "codex" if cached else str(cli),
         "version": "0.160.1",
         "binary_sha256": hashlib.sha256(cli.read_bytes()).hexdigest(),
-        "code_mode_host_binary": str(companion),
         "code_mode_host_sha256": hashlib.sha256(companion.read_bytes()).hexdigest(),
     }
+    if not cached:
+        settings["code_mode_host_binary"] = str(companion)
     monkeypatch.setattr(
         module,
         "_author_source",
@@ -83,6 +94,7 @@ def test_code_mode_companion_is_hash_bound(tmp_path: Path, monkeypatch, problem)
             module.codex_identity(settings)
     else:
         identity = module.codex_identity(settings)
+        assert identity["binary"] == str(cli)
         assert identity["code_mode_host_binary"] == str(companion)
         assert identity["code_mode_host_sha256"] == settings["code_mode_host_sha256"]
 
@@ -257,6 +269,105 @@ def test_expired_codex_deadline_blocks_dispatch_but_allows_bounded_cleanup(tmp_p
     assert len(calls) == 1
     assert calls[0][1]["timeout"] == 30
     assert runner.container_name in calls[0][0]
+
+
+@pytest.mark.parametrize(
+    "failure", ["deadline", "other_timeout", "wrong_type", "attestation", "cleanup"]
+)
+def test_post_run_attestation_preserves_only_explicit_codex_deadline(
+    tmp_path: Path, monkeypatch, failure
+) -> None:
+    pytest.importorskip("harbor")
+    from harbor.agents.installed.codex import Codex
+
+    skill_class, no_skill_class = _agent_classes()
+    monkeypatch.setattr(module, "_agent_classes", lambda: (skill_class, no_skill_class))
+    monkeypatch.setattr(
+        module,
+        "codex_identity",
+        lambda _: {"binary": str(tmp_path / "codex"), "cli_version": "0.160.1"},
+    )
+
+    async def setup(*_args):
+        pass
+
+    async def run_agent(_self, _instruction, environment, _context):
+        await environment.exec("codex exec --json")
+
+    monkeypatch.setattr(skill_class, "setup", setup)
+    monkeypatch.setattr(Codex, "run", run_agent)
+    agent_ran = False
+    commands = []
+
+    class Transport:
+        def run(self, arguments, **_kwargs):
+            nonlocal agent_ran
+            command = arguments[-1]
+            commands.append(command)
+            if "codex exec " in command:
+                agent_ran = True
+                return ProcessResult(-9, b"private model output", b"", "timeout")
+            if "sha256sum" in command:
+                return ProcessResult(0, (("b" if agent_ran else "a") * 64).encode())
+            if failure == "cleanup" and "rm -rf" in command:
+                return ProcessResult(1)
+            return ProcessResult(0)
+
+    def remaining():
+        if not agent_ran:
+            return 10
+        if failure == "other_timeout":
+            raise TimeoutError("private unrelated timeout")
+        if failure == "wrong_type":
+            raise RuntimeError("skillsbench_execution_deadline_exhausted")
+        return 10 if failure == "attestation" else 0
+
+    runner = SimpleNamespace(
+        runtime="docker",
+        transport=Transport(),
+        public_open=True,
+        container_name="owned-episode",
+        task_id="example",
+        source=SimpleNamespace(task=lambda _: {"environment": {"workdir": "/app"}}),
+        agent_timeout_seconds=3000,
+        config={"agent": {"timeout_sec": 7200}},
+        episode_started=time.monotonic(),
+        phase_remaining=remaining,
+    )
+    logs = tmp_path / "codex-logs"
+
+    def execute():
+        return module.execute_codex(
+            runner,
+            object(),
+            instruction="public task",
+            logs_dir=logs,
+            provider=CodexProvider("gpt-5.5", "http://127.0.0.1:18765/v1"),
+            bundle=SimpleNamespace(bundle_hash="a" * 64),
+        )
+
+    if failure == "cleanup":
+        with pytest.raises(ContainerUnavailable, match="codex_ephemeral_home_cleanup_failed"):
+            execute()
+        return
+    trace = execute()
+    assert trace["termination_reason"] == "codex_runtime_error"
+    assert trace["error_code"] == (
+        "skillsbench_execution_deadline_exhausted" if failure == "deadline" else None
+    )
+    assert trace["error_type"] == (
+        "RuntimeError" if failure in {"attestation", "wrong_type"} else "TimeoutError"
+    )
+    assert {"phase": "agent", "return_code": -9, "failure": "timeout"} in trace[
+        "execution_statuses"
+    ]
+    assert sum("sha256sum" in command for command in commands) == (
+        2 if failure == "attestation" else 1
+    )
+    assert json.loads((logs / "execution.json").read_text()) == trace
+    assert "private" not in json.dumps(trace)
+    if failure == "deadline":
+        assert (logs / "error.txt").read_text() == "skillsbench_execution_deadline_exhausted"
 
 
 @pytest.mark.parametrize("mount_mode", ["rw", "ro"])

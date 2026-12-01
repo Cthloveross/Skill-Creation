@@ -16,10 +16,20 @@ artifacts/raw/
 artifacts/transfer/
 .experiments/
 
+# Prepared SkillGenBench assets stay local; retain the dataset instructions and pin.
+/datasets/skillgenbench/local/
+# Publish selected result evidence explicitly. Indexes are maintained in Git.
+/results/*/*/*
+!/results/*/*/INDEX.md
+
 # Credentials and local environments
 .env
 .env.*
 /key.env
+# Machine-specific Docker locks, preparation output and recovery records.
+/runtime/
+# Internal historical working audit; published conclusions live in docs and indexes.
+/AUDIT-20261015-pipeline-correctness.md
 .venv/
 *.egg-info/
 build/

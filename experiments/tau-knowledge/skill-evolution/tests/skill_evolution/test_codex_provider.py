@@ -6,10 +6,12 @@ import ast
 import base64
 import contextlib
 import http.client
+import http.server
 import io
 import json
 import socket
 import sys
+import threading
 import urllib.error
 
 import pytest
@@ -130,6 +132,45 @@ def factory(tmp_path, monkeypatch):
         )
 
     return create
+
+
+def test_local_responses_relay_preserves_native_tools_and_records_transport(
+    factory, tmp_path, monkeypatch
+):
+    monkeypatch.setenv(
+        "AWS_BEARER_TOKEN_BEDROCK_FILE", str(tmp_path / "missing-bedrock-token.json")
+    )
+    calls = []
+    local = {
+        **PROVIDER,
+        "model": "Qwen3.8-27B",
+        "transport": "openai-responses",
+        "api_base": "http://127.0.0.1:18193/v1",
+    }
+    native = {
+        **payload(),
+        "include": ["reasoning.encrypted_content"],
+        "tools": [{"type": "custom", "name": "apply_patch", "format": {"type": "text"}}],
+    }
+
+    def opener(req, **_kwargs):
+        assert req.full_url == local["api_base"] + "/responses"
+        calls.append(json.loads(req.data))
+        return Response(json.dumps(completed()).encode())
+
+    with factory(opener, provider=local) as gateway:
+        first = request(gateway, native)
+        assert first[0] == 200
+        assert request(gateway, native) == first
+        assert len(calls) == 1
+        assert calls[0]["model"] == local["model"]
+        assert calls[0]["reasoning"]["effort"] == "medium"
+        assert calls[0]["tools"] == native["tools"]
+        assert not calls[0].get("include")
+        assert (
+            gateway._normalize(200, json.dumps(completed()).encode())["provider_transport"]
+            == "openai-responses"
+        )
 
 
 def test_null_request_limit_does_not_reintroduce_a_post_budget(factory):
@@ -889,6 +930,65 @@ def _full_resolution_image():
         buffer, format="PNG"
     )
     return base64.b64encode(buffer.getvalue()).decode()
+
+
+@pytest.mark.parametrize("byte_limit", [None, 12 * 1024 * 1024])
+def test_image_history_above_eight_mib_crosses_relay_with_same_bounded_host_limit(
+    factory, monkeypatch, byte_limit
+):
+    # jpg-ocr-stat's 22 public JPEGs total 8.26 MB before base64. Image history
+    # must cross both HTTP gates without resizing, truncation, or an extra POST.
+    encoded = _full_resolution_image()
+    content = [{"type": "input_image", "image_url": "data:image/png;base64," + encoded}] * 9
+    value = {"input": [{"role": "user", "content": content}], "stream": False}
+    body = json.dumps(value).encode()
+    assert 8 * 1024 * 1024 < len(body) < 12 * 1024 * 1024
+    calls = []
+
+    def opener(req, **_kwargs):
+        calls.append(json.loads(req.data))
+        return Response(json.dumps(completed()).encode())
+
+    options = {} if byte_limit is None else {"max_request_bytes": byte_limit}
+    controls = {**UNBOUNDED_CONTROLS, "max_input_tokens": 114688}
+    with factory(opener, controls=controls, **options) as gateway:
+        limit = byte_limit or 32 * 1024 * 1024
+        program = ast.parse(gateway.relay_path.read_text())
+        program.body.pop()  # Serve the generated relay on an ephemeral loopback port.
+        namespace = {}
+        exec(compile(program, str(gateway.relay_path), "exec"), namespace)
+        monkeypatch.setattr(sys, "argv", ["relay.py", str(gateway.socket_path), "0"])
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), namespace["Handler"])
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with contextlib.closing(
+                http.client.HTTPConnection(*server.server_address, timeout=5)
+            ) as connection:
+                connection.request("POST", "/v1/responses", body)
+                response = connection.getresponse()
+                assert response.status == 200, response.read().decode()
+                assert json.loads(response.read())["status"] == "completed"
+            assert gateway.max_request_bytes == limit
+            assert len(calls) == gateway.statistics["requests"] == 1
+            assert calls[0]["input"] == value["input"]
+            # Reject over-limit headers before reading a body or dispatching a model request.
+            for connection in (
+                http.client.HTTPConnection(*server.server_address, timeout=5),
+                UnixConnection(gateway.socket_path),
+            ):
+                with contextlib.closing(connection):
+                    connection.request(
+                        "POST", "/v1/responses", headers={"Content-Length": str(limit + 1)}
+                    )
+                    response = connection.getresponse()
+                    assert response.status == 413
+                    response.read()
+            assert len(calls) == gateway.statistics["requests"] == 1
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 @pytest.mark.parametrize("messages", [False, True])
