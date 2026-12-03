@@ -147,8 +147,11 @@ def test_single_benign_cli_demo_propagates_mode_and_runs_stages_in_order(
 def demo_spec(tmp_path, monkeypatch):
     original = load_spec()
     root = tmp_path / "experiment"
-    for directory in ("configs", "prompts", "injections", "runtime"):
+    for directory in ("configs", "prompts", "injections"):
         shutil.copytree(original.root / directory, root / directory)
+    # The fake sandbox needs its dependency pin, not host-prepared runtime trees.
+    (root / "runtime").mkdir()
+    shutil.copy2(original.root / "runtime/requirements.lock", root / "runtime/requirements.lock")
     config = root / "configs" / "experiment.yaml"
     values = yaml.safe_load(config.read_text())
     # Formal data checks are exercised by preflight tests; fake bank sessions need no copy.

@@ -649,8 +649,20 @@ def test_identity_binds_source_prompt_meta_manifest_lock_but_excludes_keys_and_r
     tmp_path, monkeypatch
 ):
     root = tmp_path / "resources"
-    for directory in ("prompts", "injections", "runtime", "configs"):
+    for directory in ("prompts", "injections", "configs"):
         shutil.copytree(EXPERIMENT_ROOT / directory, root / directory)
+    configured = load_spec(SKILLSBENCH_CONFIG)
+    runtime_inputs = [
+        "runtime/skillsbench-verifier-requirements.lock",
+        "runtime/skillsbench-bubblewrap-lock.json",
+        *(
+            configured.values["source"]["runtime_lock"].format(task_id=task)
+            for task in configured.tasks
+        ),
+    ]
+    (root / "runtime").mkdir()
+    for relative in runtime_inputs:
+        shutil.copy2(EXPERIMENT_ROOT / relative, root / relative)
     source = root / "src/tau_skill_evolution/acquisition.py"
     source.parent.mkdir(parents=True)
     source.write_text("# source v1\n")

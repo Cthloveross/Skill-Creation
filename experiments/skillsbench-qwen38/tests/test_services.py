@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -230,6 +231,38 @@ def test_parser_source_change_is_rejected_before_launch(service, monkeypatch, tm
     monkeypatch.setattr(service, "PARSER_PATH", changed, raising=False)
     with pytest.raises(RuntimeError, match="parser_fixture_verified_source_changed"):
         service.parser_provenance()
+
+
+def test_published_runtime_contains_verified_parser(tmp_path):
+    """A new checkout must prepare without a parser hidden in the author's workspace."""
+    repository = Path(__file__).resolve().parents[3]
+    runtime = Path("experiments/skillsbench-qwen38/runtime")
+    snapshot = tmp_path / "published"
+    snapshot.mkdir()
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z", "--", str(runtime)],
+        cwd=repository,
+        check=True,
+        capture_output=True,
+    ).stdout
+    subprocess.run(
+        ["git", "checkout-index", "--prefix=" + str(snapshot) + "/", "--stdin", "-z"],
+        cwd=repository,
+        input=tracked,
+        check=True,
+        capture_output=True,
+    )
+    source = snapshot / runtime / "serve.py"
+    spec = importlib.util.spec_from_file_location("published_qwen_service", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    provenance = module.parser_provenance()
+    plugin = Path(provenance["path"])
+    assert plugin.parent == source.parent
+    assert provenance["sha256"] == module.PARSER_SHA256
+    assert provenance["name"] == module.PARSER_NAME
+    compile(plugin.read_bytes(), str(plugin), "exec")
 
 
 def test_stop_preserves_evidence_when_service_child_remains(service, monkeypatch):

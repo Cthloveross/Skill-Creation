@@ -11,6 +11,8 @@
 
 固定版本的 Codex 安装在本机缓存 `~/.cache/skill-creation/tools/` 下。设置 `XDG_CACHE_HOME` 可改变缓存根，`PINNED_CODEX_DIR` 可指定工具目录。仓库内的 `private/` 存放本机私有运行记录，由 Git 忽略；文档指向它的证据链接仅在持有该本地目录时可读，GitHub 不包含这些原始日志和请求。`results/` 默认只发布索引；索引指向的本地 run 配置、状态和报告需持有对应运行目录，不能仅凭 GitHub 页面重建全部证据。
 
+Qwen 的服务启动器和输出解析插件位于 `experiments/skillsbench-qwen38/runtime/`，属于随 Git 发布的代码；模型、环境锁和运行日志需在本机准备。首次在另一台机器运行时，按 [新机器说明](experiments/skillsbench-qwen38/README.md#新机器使用插件和本地依赖) 校验插件，并使用不依赖原机 NoSkill 记录的计划。
+
 | 数据集 | 固定的上游数据 | 背景资料处理 |
 |---|---|---|
 | [τ-Knowledge](datasets/tau-knowledge/README.md) | `tau2-bench` 的 `banking_knowledge` 域，97 道银行任务和 698 篇 JSON 知识文档 | 以整篇知识文档建立索引。 |

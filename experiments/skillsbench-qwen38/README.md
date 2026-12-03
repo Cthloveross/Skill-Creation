@@ -1,5 +1,47 @@
 # Qwen3.8：SkillsBench clean + polished/v2
 
+## 新机器使用：插件和本地依赖
+
+`runtime/qwen_plain_responses_parser.py` 是随 Git 发布的启动代码，完整路径为 `experiments/skillsbench-qwen38/runtime/qwen_plain_responses_parser.py`。不需要向原作者单独索取。2026-12-02 修复了该目录的忽略规则：此前只放行 `serve.py`，导致插件存在于本机但未进入提交；之前的 NoSkill 发布验证没有覆盖这个 Qwen 服务入口。
+
+插件用于 vLLM 的 Responses 输出解析：在没有工具的请求中，处理被 `<tool_call>` 包住、原解析器会丢失正文的 JSON 回答。它不含模型权重或凭据，也不会补造缺失的回答。本次补发保留原文件字节和既有 SHA-256 固定值，没有更换解析行为。
+
+从仓库根目录更新后，执行与 `prepare` 相同的插件校验；这一步无需 GPU、vLLM 或模型文件，但需要已经完成 `make setup`：
+
+```bash
+git pull --ff-only origin main
+git ls-files --error-unmatch experiments/skillsbench-qwen38/runtime/qwen_plain_responses_parser.py
+.venv/bin/python -c 'import runpy; p=runpy.run_path("experiments/skillsbench-qwen38/runtime/serve.py")["parser_provenance"](); print(p["name"], p["sha256"])'
+```
+
+实际服务还需要本机准备模型缓存、vLLM、固定数据、Docker 镜像和题目运行锁。vLLM 固定版本见 [embedding-requirements.txt](../tau-knowledge/skill-evolution/runtime/embedding-requirements.txt)（`0.28.0`），`VLLM_BIN` 可指定本机安装。模型和 tokenizer 的 revision 由 [serve.py](runtime/serve.py) 固定，缓存位置可用 `HF_HOME`／`HF_HUB_CACHE` 配置。已有 vLLM 环境及固定 tokenizer 时，可用该环境的 Python 运行 [离线解析测试](tests/check_serving_parser.py)；它不加载模型或启动 GPU 服务。
+
+旧版控制器单测用宿主 Bash 模拟容器时，漏掉了容器 `/tmp` 的映射，可能因宿主 `/tmp/skill_schema.py` 属于其他用户而失败。测试夹具现为每个测试建立独立临时目录，并设置子进程临时目录变量；不再写宿主的共享文件。遇到此类旧版错误应更新测试代码，无需删除或修改该文件的权限。真实题目容器里的路径和作者 schema 校验逻辑保持不变。
+
+`plans/full-rerun.json` 引用的两份历史 NoSkill run 是原实验的本地证据，不随 Git 发布。没有这些记录的新机器应复制计划并重新运行全部 20 个 NoSkill，不能沿用“复用 16 个、补跑 4 个”的排程。以下生成一个本地新计划，仍为 20 题 × 5 条件、100 条 Skill 链，并把全轮调用上限调整为覆盖 100＋20＋1 次运行前检查的原有最坏预算：
+
+```bash
+python3 - <<'PY'
+import json
+from pathlib import Path
+plan = json.loads(Path("experiments/skillsbench-qwen38/plans/full-rerun.json").read_text())
+plan.pop("no_skill_reuse_from", None)
+plan["budgets"]["round_calls"] = 181500
+plan["stop"] = (
+    "Create all 100 Skill chains and evaluate all 20 NoSkill controls afresh, Skill-first. "
+    "Require the configured real smoke; preserve per-case limits, method/infrastructure "
+    "stops, the 14-day wall cap and at most two concurrent cases. Stop at 181500 calls."
+)
+with Path("experiments/skillsbench-qwen38/plans/full-fresh-local.json").open("x") as output:
+    json.dump(plan, output, indent=2)
+    output.write("\n")
+PY
+```
+
+将新计划的 `runtime_lock` 指向本机实际准备的锁模板，再在下方 `run.py prepare` 命令中用 `--plan experiments/skillsbench-qwen38/plans/full-fresh-local.json`。锁模板的相对路径以 `experiments/tau-knowledge/skill-evolution/` 为基准；它描述本机镜像，不能复制别人的锁就视为已准备。数据和镜像准备入口见 [数据说明](../../datasets/skillsbench/README.md) 与 [环境准备说明](../tau-knowledge/skill-evolution/README.md)。单题 `plans/clean.json` 不依赖历史 NoSkill 记录。
+
+2026-12-02 发布验证：仅从 Git 暂存内容导出的副本运行 `make check`，最终 **2465 passed、97 skipped**，Ruff、编译和配置检查通过；`make smoke` **1 passed**。跳过项沿用已有条件，包含未安装的本地上游数据和需要显式启用的集成测试，没有新增 skip。首检发现的本机 runtime 泛拷贝和完整上游数据依赖已改成独立测试输入，原身份、来源哈希、矩阵和失败阻断断言保留。使用已准备的 vLLM 0.28.0 对发布副本做离线解析检查，2 个恢复案例和 9 个对照均通过。随后针对宿主 `/tmp/skill_schema.py` 权限报告追加的测试夹具修复，单独运行其完整测试文件，**11 passed**；未因此再重复全仓检查。诊断先于临时目录清理，所有本次临时目录均已移除；没有加载模型或启动 GPU 实验。完整检查日志留在本机 `private/skillsbench/qwen38/parser-publication-verified-20261203T015823Z.log`。
+
 **2026-12-01：用户批准简化 SkillsBench Analyzer 协议；新实验尚未启动，等待指令。**
 当前配置使用 `acquisition.require_sufficiency_proof=false`，Analyzer 只返回 `action` 和 `document_scores`（`document_id/confidence/reason`），自行决定读文件、搜索或冻结。
 不再要求 `sufficient` 或 `coverage/evidence/gaps/conflicts` 填表。待评审文档必须评分，正常冻结仍要求 B* 非空且无待评审文档；前 5 篇、零分可入选、ID 平分排序、32768-token 整篇容量和现有权限／预算均保留。

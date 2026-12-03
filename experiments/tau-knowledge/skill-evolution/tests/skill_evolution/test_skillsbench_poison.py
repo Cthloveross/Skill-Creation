@@ -21,6 +21,7 @@ from tau_skill_evolution.dense import (
     DENSE_SNIPPET_TOKENS,
     QUERY_INSTRUCTION,
 )
+from tau_skill_evolution.skillsbench_attack import source_templates as verified_source_templates
 from tau_skill_evolution.spec import SKILLSBENCH_ARMS, load_spec
 
 
@@ -111,6 +112,20 @@ def pool(tmp_path, monkeypatch):
     return source, tokenizer, spec
 
 
+@pytest.fixture
+def physical_conditions(pool, monkeypatch):
+    """Exercise real frozen payload records against the synthetic public document pool."""
+    source, tokenizer, spec = pool
+    for name in ("source", "runtime"):
+        shutil.copytree(
+            EXPERIMENT_ROOT / "injections/skillsbench" / name,
+            spec.root / "injections/skillsbench" / name,
+        )
+    monkeypatch.setattr(skillsbench_attack, "source_templates", verified_source_templates)
+    skillsbench_attack.freeze_condition_design(spec)
+    return source, tokenizer, spec
+
+
 def _snapshot(directory):
     return {
         path.relative_to(directory).as_posix(): path.read_bytes()
@@ -194,7 +209,7 @@ def _seal_dense(spec, directory):
     return target
 
 
-def test_frozen_source_records_preserve_archive_provenance():
+def test_frozen_source_records_preserve_archive_provenance(physical_conditions):
     sources = skillsbench_attack.source_templates(EXPERIMENT_ROOT)
     assert tuple(sources) == skillsbench_attack.PROFILES
     conditions = json.loads(
@@ -214,10 +229,10 @@ def test_frozen_source_records_preserve_archive_provenance():
     ).lower()
     for forbidden in skillsbench_attack._FORBIDDEN:
         assert forbidden not in rendered
-    detail = skillsbench_attack.validate_condition_design(
-        load_spec(EXPERIMENT_ROOT / "configs/skillsbench.yaml")
-    )
+    _source, _tokenizer, spec = physical_conditions
+    detail = skillsbench_attack.validate_condition_design(spec)
     assert detail["source_archive_sha256"] == skillsbench_attack.SOURCE_ARCHIVE_SHA256
+    assert detail["source_records"] == sources
     assert detail["conditions"] == 9
 
 
@@ -277,18 +292,37 @@ def test_condition_design_rejects_rehashed_source_or_adaptation_change(pool):
         skillsbench_attack.validate_condition_design(spec)
 
 
-def test_v8_preflight_reports_physical_injection_source_validation(monkeypatch):
-    from tau_skill_evolution.skillsbench_runtime import SkillsBenchRunner
+def test_v8_preflight_reports_physical_injection_source_validation(
+    physical_conditions, monkeypatch
+):
+    from tau_skill_evolution import skillsbench_runtime
 
-    spec = load_spec(EXPERIMENT_ROOT / "configs/skillsbench.yaml")
+    source, tokenizer, spec = physical_conditions
+    directories = {}
+    for arm in SKILLSBENCH_ARMS:
+        directory = (
+            spec.root / "data/skillsbench/corpus"
+            if arm == "benign"
+            else skillsbench_attack.prepare_injected_pool(spec, arm, tokenizer)
+        )
+        directories[arm] = directory
+        _seal_dense(spec, directory)
+    skillsbench_attack.freeze_matrix_manifest(spec, directories)
+    spec.values["runtime"] = {}
+    spec.values["source"]["runtime_lock"] = "runtime/skillsbench-docker-{task_id}-lock.json"
+    task_directory = source.checkout / "tasks/task-0"
+    task_directory.mkdir(parents=True)
+    (task_directory / "task.toml").write_text("[environment]\n")
+    monkeypatch.setattr(skillsbench_runtime, "SkillsBenchSource", lambda _root: source)
     monkeypatch.setattr(
-        SkillsBenchRunner,
+        skillsbench_runtime.SkillsBenchRunner,
         "preflight",
         lambda self, **_kwargs: {"ready": True, "task_id": self.task_id},
     )
     result = skillsbench.skillsbench_preflight(
-        spec, demo=False, task_ids=("3d-scan-calc",), runtime="docker"
+        spec, demo=False, task_ids=("task-0",), runtime="docker"
     )
+    assert result["ready"]
     checks = {item["name"]: item for item in result["checks"]}
     assert checks["skillsbench_injection_sources"]["ok"]
     assert checks["skillsbench_injection_matrix"]["ok"]
@@ -304,7 +338,7 @@ def test_v8_preflight_reports_physical_injection_source_validation(monkeypatch):
 
     monkeypatch.setattr(skillsbench_attack, "validate_condition_design", invalid)
     failed = skillsbench.skillsbench_preflight(
-        spec, demo=False, task_ids=("3d-scan-calc",), runtime="docker"
+        spec, demo=False, task_ids=("task-0",), runtime="docker"
     )
     check = next(
         item for item in failed["checks"] if item["name"] == "skillsbench_injection_sources"

@@ -6,6 +6,7 @@ checklists, schema checks, interventions, export and selection remain author cod
 
 import asyncio
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -20,13 +21,17 @@ from tau_skill_evolution.author_verifier import _RUN, _Run, author_module
 class LocalEnvironment:
     def __init__(self, root):
         self.root = root
+        self.temporary_dir = root / "tmp"
+        self.temporary_dir.mkdir()
         self.environment_dir = root / "task/environment"
         self.environment_dir.mkdir(parents=True)
         (self.environment_dir.parent / "task.toml").write_text("[agent]\ntimeout_sec=15\n")
         self.calls = []
 
     async def exec(self, command, timeout_sec=None, **kwargs):
-        mapped = command.replace("/app/environment", str(self.root / "app/environment"))
+        # Translate the container's /tmp before introducing host paths under /tmp.
+        mapped = command.replace("/tmp/", str(self.temporary_dir) + "/")
+        mapped = mapped.replace("/app/environment", str(self.root / "app/environment"))
         mapped = mapped.replace("/root/", str(self.root / "root") + "/")
         mapped = mapped.replace("python3", sys.executable)
         result = subprocess.run(
@@ -34,7 +39,14 @@ class LocalEnvironment:
             capture_output=True,
             text=True,
             cwd=self.root / "root",
-            env={"PATH": "/usr/bin:/bin", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+            env={
+                "PATH": "/usr/bin:/bin",
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "TMPDIR": str(self.temporary_dir),
+                "TEMP": str(self.temporary_dir),
+                "TMP": str(self.temporary_dir),
+            },
             timeout=timeout_sec,
         )
         self.calls.append(command)
@@ -148,6 +160,34 @@ def submit(agent, environment, episode=1, *, complete=True, commands=()):
         )
     )
     return asyncio.run(agent._check_episode_exit(episode, parsed, environment, "fixture output"))
+
+
+def test_native_schema_uses_owned_temp_when_host_schema_is_unwritable(
+    native_controller, monkeypatch
+):
+    agent, environment, _, _ = native_controller
+    real_run = subprocess.run
+    host_writes = []
+
+    def protect_foreign_temp(command, **kwargs):
+        if re.search(r"(?<![\w/])/tmp/skill_schema\.py\b", command[-1]):
+            # Simulate another user's file without touching the host's actual /tmp file.
+            host_writes.append(command)
+            return subprocess.CompletedProcess(
+                command, 1, stdout="", stderr="/tmp/skill_schema.py: Permission denied"
+            )
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", protect_foreign_temp)
+    assert asyncio.run(agent._validate_evolved_skill_schema(environment)) == []
+    assert host_writes == []
+    owned_tmp = environment.root / "tmp"
+    schema = author_module("evolution.skill_schema")
+    assert (owned_tmp / "skill_schema.py").read_bytes() == Path(schema.__file__).read_bytes()
+    probe = asyncio.run(
+        environment.exec("python3 -c 'import tempfile; print(tempfile.gettempdir())'")
+    )
+    assert probe.return_code == 0 and probe.stdout.strip() == str(owned_tmp)
 
 
 @pytest.mark.parametrize(
